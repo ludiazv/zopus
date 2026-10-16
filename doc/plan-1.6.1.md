@@ -348,6 +348,15 @@ measured against a known-good baseline. Status as of 2026-10-16 (checked in the 
 
 ### Gate closed — two doc defects to fix as M6 step 0
 
+**Migration accepted 2026-10-16.** All ten acceptance criteria verified from a fresh clone of tag
+`1.6.1` (9 commits above `baseline-1.5.2`): cold offline build 1 m 16 s, 17/17 host tests, 36/36
+steps, object counts unchanged, exports 371 → 388 (+18/−1), external consumer via **gcc** reports
+`libopus 1.6.1`, aarch64-check 5/5, probe green on 1.6.1 headers with 2.0.2 adopted, S3 guard
+proven to bite. Two residual nits, docs-only: the leak note undercounts (`opus_private.h`-only
+exports are 9 of 18, not 7; internal-only overall is 15 of 18 — only the 24-bit trio is public),
+and the tags are lightweight, so `git describe` fails (make `baseline-1.5.2` and `1.6.1`
+annotated).
+
 1. `doc/BASELINE-1.5.2.md`'s checklist says "translate-c probe re-run **only if the pin changes**".
    Wrong: the probe must be re-run against the **1.6.1 headers** regardless (M4.1/M4.2) — 1.6.1
    renamed `__opus_check_*` → `opus_check_*`, which is exactly the C3 surface, and C2 translates
@@ -484,8 +493,10 @@ rather than assuming.
 4. Object counts match M3.3 exactly.
 5. `opus_get_version_string()` returns `libopus 1.6.1` from an external consumer compiled
    against the installed headers in the **default** (Debug) build.
-6. Source accounting: 261 `.c`/`.s` files, each in exactly one group or the excluded list; the
-   build fails if a file is unaccounted (demonstrated by temporarily deleting an entry).
+6. Source accounting: **262** `.c`/`.s`/`.S` files (the walk was case-sensitive at plan time and
+   missed `.S`; fixed in the close-out commit), each in exactly one group or the excluded list; the
+   build fails if a file is unaccounted (demonstrated by temporarily deleting an entry — verified
+   by the reviewer: removing `celt/arm/celt_pitch_xcorr_arm-gnu.S` fails with the S3 error).
 7. Probe RESULTS.md regenerated for 1.6.1 headers on x86_64 and aarch64, with the
    `opus_check_*` rename recorded and translate-c 2.0.2 either adopted or explicitly declined.
 8. New tests T9/T10/T11 and the T4/T2 improvements are present and passing.
@@ -575,3 +586,9 @@ for ToC-only single-byte packet`, `Abort if we overflow the pseudostack`,
 (`Fix run-time warning in NSQ_del_dec_avx2()`, `fixing vec_avx.h when compiled without __AVX__`,
 `Fix AVX detection code`). Out of scope but shipped: 24-bit API, QEXT/96 kHz, OSCE/BBWENet,
 OpusCustom cleanup.
+
+Post-acceptance (2026-10-16): the two residual nits above were fixed in a
+follow-up commit (leak note now gives the full 15/18 internal-only
+breakdown; both tags re-created as annotated so `git describe` works), and
+tag `1.6.1` was re-pointed to that commit — 10 commits above
+`baseline-1.5.2`. No code, build, or measured-number changes.

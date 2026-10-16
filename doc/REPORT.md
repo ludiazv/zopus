@@ -436,15 +436,25 @@ New 1.6.1 exports by attribution (18 new / 1 removed):
   pre-hardening 1.6.1 archive had 386 exports = 371 + 16 − 1).
 - **Removed (1):** `skip_extension`.
 
-Internal-symbol leakage note (plan W5, flagged in final review): 7 of the
-18 new exports are declared only in `src/opus_private.h` —
-`opus_extension_iterator_init/next/find/reset/set_frame_max` and
-`opus_packet_extensions_count_ext` / `opus_packet_extensions_parse_ext`.
-They are internal API, not part of the public `opus.h` surface, but they
-are exported (undefined-resolvable) from the static archive. That is
-upstream 1.6.1 behavior (the functions are non-static and the archive
-exports all defined externs); recorded here so a future consumer does not
-mistake them for public API.
+Internal-symbol leakage note (plan W5, flagged in final review): 15 of
+the 18 new exports are internal-only — declared in no public header; only
+the 24-bit trio is public API. Header grep over the pinned tree:
+- **public (`include/opus.h`): 3** — `opus_encode24`, `opus_decode24`,
+  `opus_decoder_dred_decode24`.
+- **`src/opus_private.h` only: 9** — `opus_extension_iterator_init/next/
+  find/reset/set_frame_max`, `opus_packet_extensions_count_ext`,
+  `opus_packet_extensions_parse_ext`, `downmix_int24`,
+  `opus_pcm_soft_clip_impl`.
+- **other internal headers: 6** —
+  `mapping_matrix_multiply_channel_in_int24` /
+  `mapping_matrix_multiply_channel_out_int24` (`src/mapping_matrix.h`),
+  `celt_float2int16_c` / `opus_limit2_checkwithin1_c` (`celt/mathops.h`),
+  `celt_fatal` (`celt/arch.h`), `validate_celt_decoder` (`celt/celt.h`).
+These 15 are not part of the public `opus.h` surface, but they are
+exported (undefined-resolvable) from the static archive. That is upstream
+1.6.1 behavior (the functions are non-static and the archive exports all
+defined externs); recorded here so a future consumer does not mistake
+them for public API.
 
 Hard-stop audit (doc/plan-1.6.1.md §10): #1 object counts — held; #2 S3
 accounting — held (7 exclusions added, check green); #3 new file into
