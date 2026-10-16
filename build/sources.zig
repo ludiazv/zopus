@@ -1,4 +1,4 @@
-//! Explicit source-file accounting for the vendored libopus 1.5.2 tree
+//! Explicit source-file accounting for the vendored libopus 1.6.1 tree
 //! (third_party/opus/), per spec S3/S4.
 //!
 //! Every .c and .s file in the tree appears in exactly one of:
@@ -318,10 +318,12 @@ pub const excluded: []const struct { []const u8, []const u8 } = &.{
     .{ "celt/tests/test_unit_dft.c", "upstream unit test (S4)" },
     .{ "celt/tests/test_unit_entropy.c", "upstream unit test (S4)" },
     .{ "celt/tests/test_unit_laplace.c", "upstream unit test (S4)" },
+    .{ "celt/tests/test_unit_mini_kfft.c", "upstream unit test (S4)" },
     .{ "celt/tests/test_unit_mathops.c", "upstream unit test (S4)" },
     .{ "celt/tests/test_unit_mdct.c", "upstream unit test (S4)" },
     .{ "celt/tests/test_unit_rotation.c", "upstream unit test (S4)" },
     .{ "celt/tests/test_unit_types.c", "upstream unit test (S4)" },
+    .{ "celt/mini_kfft.c", "standalone kiss-fft helper #included by upstream tools/tests only (celt/tests/test_unit_mini_kfft.c, src/qext_compare.c, dnn/dump_data.c, dnn/dred_compare.c); in no upstream library list (S4)" },
     // --- CMake feature-detection helpers ---
     .{ "cmake/cpu_info_by_asm.c", "CMake CPU detection helper (S4: tools)" },
     .{ "cmake/cpu_info_by_c.c", "CMake CPU detection helper (S4: tools)" },
@@ -330,8 +332,11 @@ pub const excluded: []const struct { []const u8, []const u8 } = &.{
     .{ "dnn/arm/arm_dnn_map.c", "DNN RTCD dispatch map; DNN disabled (S4)" },
     .{ "dnn/arm/nnet_dotprod.c", "DNN dotprod kernels; DNN disabled (S4)" },
     .{ "dnn/arm/nnet_neon.c", "DNN NEON kernels; DNN disabled (S4)" },
+    .{ "dnn/bbwenet_data.c", "BBWENet weights; OSCE/BWE excluded (S4)" },
     .{ "dnn/burg.c", "deep PLC (LPCNet) source; deep PLC disabled (S4)" },
+    .{ "dnn/bwe_demo.c", "upstream tool; DRED/BWE excluded (S4)" },
     .{ "dnn/dred_coding.c", "DRED source; DRED disabled (S4)" },
+    .{ "dnn/dred_compare.c", "upstream tool; DRED excluded (S4)" },
     .{ "dnn/dred_decoder.c", "DRED source; DRED disabled (S4)" },
     .{ "dnn/dred_encoder.c", "DRED source; DRED disabled (S4)" },
     .{ "dnn/dred_rdovae_dec.c", "DRED source; DRED disabled (S4)" },
@@ -404,6 +409,7 @@ pub const excluded: []const struct { []const u8, []const u8 } = &.{
     // --- tools (S4) ---
     .{ "src/opus_compare.c", "bitrate-comparison tool (S4: tools)" },
     .{ "src/opus_demo.c", "demo CLI tool (S4: tools)" },
+    .{ "src/qext_compare.c", "upstream tool; QEXT excluded (S4)" },
     .{ "src/repacketizer_demo.c", "repacketizer demo tool (S4: tools)" },
     // --- RTCD (silk) ---
     .{ "silk/arm/arm_silk_map.c", "RTCD dispatch map; RTCD is disabled (X6)" },
@@ -412,6 +418,7 @@ pub const excluded: []const struct { []const u8, []const u8 } = &.{
     .{ "silk/tests/test_unit_LPC_inv_pred_gain.c", "upstream unit test (S4)" },
     .{ "tests/opus_encode_regressions.c", "upstream test (S4)" },
     .{ "tests/test_opus_api.c", "upstream test (S4)" },
+    .{ "tests/test_opus_custom.c", "upstream test; custom API excluded (S4)" },
     .{ "tests/test_opus_decode.c", "upstream test (S4)" },
     .{ "tests/test_opus_dred.c", "upstream test; DRED disabled (S4)" },
     .{ "tests/test_opus_encode.c", "upstream test (S4)" },
