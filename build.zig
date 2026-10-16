@@ -146,7 +146,17 @@ pub fn build(b: *std.Build) !void {
             .optimize = optimize,
         });
         test_mod.addImport("opus", opus_mod);
+        test_mod.addImport("opus_c", opus_c);
         test_mod.addImport("sources", sources_mod);
+        // T9 golden hashes apply only to the default host configuration
+        // (baseline x86_64, SIMD on, Debug): the kernels of other
+        // configurations legitimately produce different bytes.
+        const test_config_options = b.addOptions();
+        std.Build.Step.Options.addOption(test_config_options, bool, "check_golden_hashes",
+            simd_enabled and
+                target.result.cpu.model == std.Target.Cpu.Model.baseline(.x86_64, target.result.os) and
+                optimize == .debug);
+        test_mod.addOptions("test_config", test_config_options);
         test_mod.linkLibrary(lib);
         const tests = b.addTest(.{ .name = "test", .root_module = test_mod });
         const run_tests = b.addRunArtifact(tests);
@@ -675,7 +685,19 @@ fn buildCrossCheck(b: *std.Build, translate_c: *std.Build.Dependency, optimize: 
             .optimize = optimize,
         });
         test_mod.addImport("opus", opus_mod);
+        test_mod.addImport("opus_c", opus_c);
         test_mod.addImport("sources", sources_mod);
+        // T9 golden hashes apply only to the baseline variant with SIMD
+        // on in Debug (same kernels as the default host build). The
+        // other variants run the suite without the golden assertions
+        // (and without T9's file I/O, so parallel test steps cannot
+        // race on a shared temp dir).
+        const test_config_options = b.addOptions();
+        std.Build.Step.Options.addOption(test_config_options, bool, "check_golden_hashes",
+            variant.simd_enabled and
+                variant.cpu_model == std.Target.Cpu.Model.baseline(.x86_64, linux_os) and
+                optimize == .debug);
+        test_mod.addOptions("test_config", test_config_options);
         test_mod.linkLibrary(lib);
         const test_name = std.fmt.allocPrint(b.allocator, "test_{s}", .{variant.name}) catch @panic("OOM");
         const tests = b.addTest(.{ .name = test_name, .root_module = test_mod });

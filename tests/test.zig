@@ -7,14 +7,23 @@
 //!       buffer, non-multiple-of-channels pcm, corrupt packet, and the
 //!       empty-packet PLC path).
 //! - T6: determinism of encode and decode.
+//! - T9: version-pinned round trip through a packet file (golden hashes;
+//!       golden assertions run only in the default host configuration).
+//! - T10: 96 kHz is rejected while ENABLE_QEXT is off (1.6.1 gate).
+//! - T11: the 1.6.1 QEXT/OSCE-BWE encoder CTLs are compiled out
+//!       (OPUS_UNIMPLEMENTED) in this build.
+//! - M6.5b: encoding into a 1-byte buffer yields a 1-byte truncated
+//!       packet (libopus truncation semantics, pinned).
 //!
 //! T7/T8 (cross-build tolerance and quality) run in the cross-check step
 //! (tests/cross_runner.zig), because they compare multiple builds.
 
 const std = @import("std");
 const opus = @import("opus");
+const c = @import("opus_c");
 const signal = @import("signal.zig");
 const sources = @import("sources");
+const test_config = @import("test_config");
 
 const linux_os = std.Target.Os{ .tag = .linux, .version_range = .{ .none = {} } };
 
@@ -75,7 +84,7 @@ test "T1: overall level selection" {
 }
 
 test "T1: DRED extension disabled" {
-    // The opus_dred_* API stubs are always present in libopus 1.5.2,
+    // The opus_dred_* API stubs are always present in libopus 1.6.1,
     // but with ENABLE_DRED undefined they must be no-ops: alloc returns
     // NULL and get_size() returns 0.
     try std.testing.expect(opus.dredDisabled());
@@ -117,7 +126,7 @@ fn roundTrip(gpa: std.mem.Allocator) !struct {
 
     var dec = try opus.Decoder.init(signal.SAMPLE_RATE, signal.CHANNELS);
     defer dec.deinit();
-    // OPUS_GET_LOOKAHEAD is an encoder CTL in libopus 1.5.2.
+    // OPUS_GET_LOOKAHEAD is an encoder CTL in libopus 1.6.1.
     const lookahead = try enc.getLookahead();
 
     const decoded = try gpa.alloc(i16, signal.N_FRAMES * signal.FRAME_SAMPLES * signal.CHANNELS);
@@ -363,4 +372,181 @@ test "T6: determinism" {
 
     try std.testing.expectEqual(h1, h2);
     try std.testing.expectEqual(d1, d2);
+}
+
+// ---------------------------------------------------------------------------
+// T9: version-pinned round trip (M6.3).
+// ---------------------------------------------------------------------------
+
+// Golden hashes for the canonical signal with libopus 1.6.1 in the default
+// host configuration (x86_64 baseline, SIMD on, Debug). PCM is NOT
+// bit-stable across libopus versions - the 1.5.2 values were
+// 91cd580bbcb73068 / a6a83aba6d2e4378 (doc/BASELINE-1.5.2.md) - so these
+// hashes pin the vendored version and this build configuration: swapping
+// the tree or the config without updating the docs fails this test
+// loudly. test_config.check_golden_hashes (set by build.zig) is true only
+// for that configuration; other configurations (v2/v3/v4, -Dsimd=off,
+// ReleaseFast) run the same round trip in memory without the golden
+// assertions and without the file I/O (so parallel cross-check test
+// steps cannot race on a shared temp dir).
+const T9_GOLDEN_ENC_HASH: u64 = 0x3a30938d9da32aec;
+const T9_GOLDEN_DEC_HASH: u64 = 0x532ffee0a473b88f;
+
+test "T9: version-pinned round trip" {
+    var gpa = std.heap.DebugAllocator(.{}){};
+    defer std.debug.assert(gpa.deinit() == .ok);
+    const alloc = gpa.allocator();
+
+    // 1. Encode the canonical signal in memory; hash the packets.
+    var enc = try opus.Encoder.init(signal.SAMPLE_RATE, signal.CHANNELS, .audio);
+    defer enc.deinit();
+    try enc.setBitrate(signal.BITRATE);
+    const pcm_in = try signal.generateSignal(alloc);
+    defer alloc.free(pcm_in);
+
+    var packets = std.ArrayList([]const u8).empty;
+    defer {
+        for (packets.items) |p| alloc.free(p);
+        packets.deinit(alloc);
+    }
+    {
+        const out_buf = try alloc.alloc(u8, signal.MAX_PACKET);
+        defer alloc.free(out_buf);
+        for (0..signal.N_FRAMES) |frame| {
+            const start = frame * signal.FRAME_SAMPLES * signal.CHANNELS;
+            const packet = try enc.encode(pcm_in[start .. start + signal.FRAME_SAMPLES * signal.CHANNELS], out_buf);
+            try packets.append(alloc, try alloc.dupe(u8, packet));
+        }
+    }
+    const enc_hash = signal.encodeHash(packets.items);
+
+    // 2. Decode the packets with a fresh decoder.
+    var dec = try opus.Decoder.init(signal.SAMPLE_RATE, signal.CHANNELS);
+    defer dec.deinit();
+    const decoded = try alloc.alloc(i16, signal.N_FRAMES * signal.FRAME_SAMPLES * signal.CHANNELS);
+    defer alloc.free(decoded);
+    var total: usize = 0;
+
+    if (test_config.check_golden_hashes) {
+        // Golden configuration: round trip through a packet file (u32 LE
+        // length + bytes, the cross-check harness format) and assert the
+        // version-pinned hashes.
+        var io_t = std.Io.Threaded.init(alloc, .{});
+        defer std.Io.Threaded.deinit(&io_t);
+        const io = std.Io.Threaded.io(&io_t);
+
+        const cwd = std.Io.Dir.cwd();
+        const tmp = "zopus_t9_tmp";
+        cwd.createDir(io, tmp, .default_dir) catch |err| switch (err) {
+            error.PathAlreadyExists => {},
+            else => return err,
+        };
+        defer cwd.deleteTree(io, tmp) catch {};
+
+        const pkt_path = std.Io.Dir.path.join(alloc, &.{ tmp, "t9.pkt" }) catch unreachable;
+        defer alloc.free(pkt_path);
+        {
+            var file = try cwd.createFile(io, pkt_path, .{});
+            defer file.close(io);
+            for (packets.items) |packet| {
+                const len = std.mem.nativeToLittle(u32, @intCast(packet.len));
+                try file.writeStreamingAll(io, std.mem.asBytes(&len));
+                try file.writeStreamingAll(io, packet);
+            }
+        }
+
+        const data = try cwd.readFileAlloc(io, pkt_path, alloc, .unlimited);
+        defer alloc.free(data);
+        var pos: usize = 0;
+        while (pos + 4 <= data.len) {
+            const len = @as(u32, data[pos]) |
+                (@as(u32, data[pos + 1]) << 8) |
+                (@as(u32, data[pos + 2]) << 16) |
+                (@as(u32, data[pos + 3]) << 24);
+            pos += 4;
+            if (pos + len > data.len) return error.BadPacketFile;
+            total += try dec.decode(data[pos .. pos + len], decoded[total * signal.CHANNELS ..]);
+            pos += len;
+        }
+
+        try std.testing.expectEqual(@as(usize, signal.SAMPLE_RATE) * signal.N_SECONDS, total);
+        const dec_hash = signal.pcmHash(decoded);
+        if (enc_hash != T9_GOLDEN_ENC_HASH or dec_hash != T9_GOLDEN_DEC_HASH) {
+            std.debug.panic("T9: enc_hash={x} (golden {x}) dec_hash={x} (golden {x})", .{
+                enc_hash, T9_GOLDEN_ENC_HASH, dec_hash, T9_GOLDEN_DEC_HASH,
+            });
+        }
+    } else {
+        // Non-golden configuration: in-memory decode, sample-count check.
+        for (packets.items) |packet| {
+            total += try dec.decode(packet, decoded[total * signal.CHANNELS ..]);
+        }
+        try std.testing.expectEqual(@as(usize, signal.SAMPLE_RATE) * signal.N_SECONDS, total);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// T10: 96 kHz gate (M6.4).
+// ---------------------------------------------------------------------------
+
+test "T10: 96 kHz rejected by encoder while QEXT is off" {
+    // 1.6.1 accepts 96 kHz only when ENABLE_QEXT is defined (W3 / M3.1);
+    // this build leaves it undefined, so the wrapper must reject 96000
+    // with BadArg. If QEXT is ever enabled, this test must be updated
+    // (and SampleRates extended) deliberately.
+    var enc = opus.Encoder.init(96_000, 2, .audio) catch |err| {
+        try std.testing.expect(err == opus.Error.BadArg);
+        return;
+    };
+    enc.deinit();
+    unreachable;
+}
+
+test "T10: 96 kHz rejected by decoder while QEXT is off" {
+    var dec = opus.Decoder.init(96_000, 2) catch |err| {
+        try std.testing.expect(err == opus.Error.BadArg);
+        return;
+    };
+    dec.deinit();
+    unreachable;
+}
+
+// ---------------------------------------------------------------------------
+// T11: 1.6.1 CTLs compiled out (M6.5).
+// ---------------------------------------------------------------------------
+
+test "T11: QEXT and OSCE-BWE CTLs are OPUS_UNIMPLEMENTED" {
+    // The CTL request codes exist in the 1.6.1 header (and therefore in
+    // the generated opus_c module), but with ENABLE_QEXT and
+    // ENABLE_OSCE_BWE undefined the library must answer
+    // OPUS_UNIMPLEMENTED (M3.1). This pins the compiled-out state.
+    var enc = try opus.Encoder.init(signal.SAMPLE_RATE, signal.CHANNELS, .audio);
+    defer enc.deinit();
+
+    const qext = c.opus_encoder_ctl(enc.handle, c.OPUS_SET_QEXT_REQUEST, @as(c_int, 1));
+    try std.testing.expectEqual(@as(c_int, c.OPUS_UNIMPLEMENTED), qext);
+
+    const osce = c.opus_encoder_ctl(enc.handle, c.OPUS_SET_OSCE_BWE_REQUEST, @as(c_int, 1));
+    try std.testing.expectEqual(@as(c_int, c.OPUS_UNIMPLEMENTED), osce);
+}
+
+// ---------------------------------------------------------------------------
+// M6.5b: 1-byte out buffer truncation.
+// ---------------------------------------------------------------------------
+
+test "M6.5b: 1-byte out buffer yields a 1-byte packet" {
+    var gpa = std.heap.DebugAllocator(.{}){};
+    defer std.debug.assert(gpa.deinit() == .ok);
+    var enc = try opus.Encoder.init(signal.SAMPLE_RATE, signal.CHANNELS, .audio);
+    defer enc.deinit();
+
+    const pcm = try gpa.allocator().alloc(i16, signal.FRAME_SAMPLES * signal.CHANNELS);
+    defer gpa.allocator().free(pcm);
+    @memset(pcm, 100);
+
+    // libopus truncates the output to the requested size instead of
+    // failing: a 1-byte buffer yields a 1-byte (truncated) packet.
+    var out: [1]u8 = undefined;
+    const packet = try enc.encode(pcm, &out);
+    try std.testing.expectEqual(@as(usize, 1), packet.len);
 }
