@@ -1,0 +1,328 @@
+# Review of the zopus implementation (spec v1.2)
+
+**Reviewer:** independent review of `README.md` + `doc/REPORT.md` against `doc/plan.md`
+**Date:** 2026-10-15 · **Toolchain used for review:** Zig 0.17.0 (`/home/ldiaz/.local/zig/zig`), host x86_64-linux-gnu
+**Method:** every load-bearing claim in the README/REPORT was re-derived from scratch (fresh
+downloads, cold build caches, clean checkouts, `nm`/`readelf`/`objdump`, a network-isolated
+build, an external C consumer, and extra adversarial tests added to a throwaway copy).
+Nothing in the repo was modified.
+
+## Verdict
+
+**Technically the implementation is correct and the reported measurements are honest and
+reproducible.** I could not find a single functional defect in the build, the SIMD level
+selection, the source accounting, the wrapper, or the test results — the numbers in the
+README/REPORT match what I measured byte-for-byte.
+
+**The review is nevertheless NOT a pass as-is.** Two items are blocking, and they are both
+about *process and claims*, not code:
+
+1. Spec **S1 / §12 stop condition was not honoured**, and REPORT §1 asserts a verification
+   result that is **false** (a newer stable libopus exists and has for ~9 months).
+2. The default `zig build` artifact — the thing this project exists to deliver — **cannot be
+   linked by an external C project** (UBSan references). Spec B5/§9 is only satisfied for the
+   in-repo example.
+
+Everything else is fixable in a short follow-up. Detailed findings below, each with the
+evidence I generated.
+
+---
+
+## A. Verified correct (independently reproduced)
+
+| Claim | How I verified it | Result |
+|---|---|---|
+| Tarball SHA-256 `65c1d2f7…7ce1` | downloaded `opus-1.5.2.tar.gz` from downloads.xiph.org, `sha256sum` | **exact match** |
+| `third_party/opus/` byte-identical to 1.5.2, unmodified | fresh extraction + `diff -r opus-1.5.2 third_party/opus` | **zero differences** (AC-4 ✅) |
+| S3 source accounting complete | enumerated all `.c`/`.s` in the tree (254) and diffed against the lists in `build/sources.zig` | 254 listed, 254 in tree, **no duplicates, no gaps** (AC-6 ✅). Group sizes 132/3/6/3/6 + 104 excluded match REPORT §8 exactly |
+| `checkSourceAccounting` actually enforces it | read the walker + `assertAllExist`; it also rejects grouped∩excluded and phantom entries | sound |
+| Clean-checkout build works, offline | copied repo without `.zig-cache`/`zig-out`, `ZIG_GLOBAL_CACHE_DIR` fresh, and separately `unshare -rn zig build` | **exit 0, no network needed** (B7 ✅; deps are vendored in `zig-pkg/`) |
+| Host suite 9/9 | ran the produced test binary directly | `All 14 tests passed` (9 repo + 5 of mine); repo suite: 9/9 |
+| cross-check 45/45 + T1/T3/T7/T8 | cold-cache `zig build cross-check` | `66/66 steps succeeded; 45/45 tests passed`; T3/T7/T8/T1 all OK |
+| T2: lookahead 312, max diff 3075, SNR 20.87 dB | test output | **identical** |
+| T7: 1/1/1/1/0, threshold 8 | cross_runner output | **identical** |
+| T8: 20.87/20.87/20.88/20.88/20.86, Δ≤0.02, threshold 1.00 | cross_runner output | **identical** |
+| `ENC_HASH=91cd580bbcb73068`, `DEC_HASH=a6a83aba6d2e4378`, `LOOKAHEAD=312`, `DECODED_SAMPLES=48000` | ran `zig-out/bin/opus_c_example` | **identical** |
+| Object counts 135/141/144/144/132 (x86), 138 (aarch64 NEON), 132 (aarch64 `-Dsimd=off`) | `ar t` on each archive | **identical** |
+| X1/X4 level selection incl. v4→avx2 | T1 unit test + `-Dcpu=x86_64_v{2,3,4}` builds (141/144/144 objects) | ✅ |
+| B6/D3: default CPU forced to baseline | bare `zig build` on an AVX-512 host → 135 objects, **0** SSE4.1/AVX2 objects | ✅ |
+| B10: `-Dsimd=off` → no SIMD group, no SIMD macros | generated `config.h` shows all `OPUS_X86_*`/`OPUS_ARM_*` as `#undef`; 132 objects | ✅ |
+| X2: PRESUME/MAY_HAVE macros | inspected generated `config.h` for each level | correct per level |
+| SIMD paths are actually *live* (not dead code) | `nm --undefined-only` per archive: baseline → `celt_inner_prod_sse`, `xcorr_kernel_sse`, `dual_inner_prod_sse`, `comb_filter_const_sse`, `op_pvq_search_sse2`; v2 → +`silk_NSQ_sse4_1`, `silk_NSQ_del_dec_sse4_1`, `silk_VAD_GetSA_Q8_sse4_1`, `silk_VQ_WMat_EC_sse4_1`; v3/v4 → +`celt_pitch_xcorr_avx2`, `silk_NSQ_del_dec_avx2`, `silk_inner_product_FLP_avx2` | ✅ dispatch works with RTCD off |
+| `sources.zig` comment that `pitch_sse2.c`, `celt_lpc_sse4_1.c`, `pitch_sse4_1.c` compile to nothing in the float build | `nm --defined-only` on those objects | **0 exported symbols each** — comment is accurate |
+| X4 note (v4 may still need AVX-512) | `objdump -d` every object in `libopus_v4.a` for `%zmm`/`%k0-7` | none emitted in the Debug build; note is conservative, not wrong |
+| No `@cImport` in project code | `grep -rn "@cImport" src build.zig build tests c probe` | only hit is inside the vendored translate-c README (AC-5 ✅) |
+| Probe G1/G2 reproducible | `cd probe && zig build` and `-Dtarget=aarch64-linux-gnu`, both with cold caches | C1, C2 compile; C4 `cmp` of two translations passes; both targets ✅ |
+| C3 claim about the translated macro | grepped the generated `opus_c.zig` | `pub inline fn OPUS_SET_BITRATE(x: anytype) @TypeOf(__opus_check_int(x))` — exactly as reported; D5 workaround (`OPUS_SET_BITRATE_REQUEST` = 4002 + `opus_encoder_ctl`) is correct and used in both wrapper and C example |
+| D6 (`OPUS_GET_LOOKAHEAD` is an encoder CTL here) | `grep OPUS_GET_LOOKAHEAD src/*.c` → only `opus_encoder.c:2835` and `opus_multistream_encoder.c:1174`; `opus_defines.h:154` sits in the *Encoder CTL* section | **correct**; decoder CTL genuinely returns `OPUS_UNIMPLEMENTED` |
+| D2 substance | `opus_encoder.c` calls `opus_packet_pad` (:1261, :2450), `opus_repacketizer_init/cat/out_range_impl` (:1606–1673) → `repacketizer.c` is a hard link dep; `opus_dred_alloc`/`opus_dred_get_size` are `#ifdef ENABLE_DRED`-guarded stubs in `opus_decoder.c` (:1362–1375) | **correct**; `nm` on all five archives confirms `opus_multistream_encoder*`, `opus_multistream_decoder*`, `opus_projection_*`, `opus_custom_{encoder,decoder}_create`, `ne10_*`, `dred_rdovae*`, `nnet_*` are all absent |
+| Wrapper contract (validate before C, no panics) | added 5 adversarial tests to a scratch copy: garbage packet → `InvalidPacket`; empty packet → PLC returns 960 frames; `pcm.len % 2 != 0` → `BadArg`; undersized decode buffer → `BufferTooSmall`; tiny `out` → upstream 1-byte special case, no panic | ✅ no panics, correct errors |
+| aarch64 compile+link (T1/T3, AC-3) | `zig build -Dtarget=aarch64-linux-gnu` (and `-Dsimd=off`); `readelf -h` on `celt_neon_intr.o` and on `opus_c_example` | ELF64 **AArch64**; 6 NEON objects present; C example links; nothing executed ✅ |
+| C example uses only the public API (AC-7) | read `c/main.c` | ✅ |
+
+---
+
+## B. Blocking findings
+
+### B1. S1 was not honoured, and REPORT §1 states a false result — **must fix**
+
+REPORT §1: *"Version: 1.5.2 (pinned per S1; downloads.xiph.org/releases/opus/ checked first —
+no newer stable release exists)."*
+
+That is not true, and it is not a judgement call:
+
+```
+$ curl -sL https://downloads.xiph.org/releases/opus/ | grep -oE 'opus-1\.[0-9.]+\.tar\.gz'
+… opus-1.5.2.tar.gz  opus-1.6.tar.gz  opus-1.6.1.tar.gz
+  opus-1.6.tar.gz   listed 2025-12-15
+  opus-1.6.1.tar.gz listed 2026-01-15
+```
+`opus-codec.org/release/stable/2026-01-14/libopus-1_6_1.html` — it is published under
+**/release/stable/**, i.e. a stable release, ~9 months before the probe date (2026-10-14).
+
+Spec S1: *"Before pinning, check downloads.xiph.org/releases/opus/ for a newer stable release.
+If one exists, stop and report."* Spec §12 lists exactly this as a stop condition.
+
+Two separate problems: (a) the stop condition was skipped; (b) the report asserts a check
+result that fails when re-run. The second is the more serious one — the report is the audit
+trail, and this line is not trustworthy.
+
+**Required:** escalate to the owner. Either (i) re-do the work against 1.6.1, or (ii) get an
+explicit owner waiver recording that 1.5.2 is pinned deliberately (the spec title does say
+"libopus 1.5.2", so a waiver is plausible — but it must be the owner's decision, written down,
+and REPORT §1 must be corrected to state the facts). Note 1.6 also changes the surface you
+care about (it drops the private `__opus_check_*` macros that C3's macro translation depends
+on), so this is not a no-op re-pin.
+
+### B2. The default build's `libopus.a` is not linkable by an external C project — **must fix**
+
+This project's stated purpose (README line 1–3) is a static libopus "linked statically for C".
+The default `zig build` (Debug) compiles the C sources with C sanitisation on, so the
+installed archive carries UBSan references:
+
+```
+$ zig build                       # default = Debug
+$ zig cc -O2 -I zig-out/include consumer.c zig-out/lib/libopus.a -lm
+ld.lld: error: undefined symbol: __ubsan_handle_type_mismatch_v1
+>>> referenced by init_encoder.c:56 … (silk_init_encoder) in archive zig-out/lib/libopus.a
+… 14 more undefined __ubsan_handle_* symbols
+```
+With `-Doptimize=ReleaseFast` or `-Doptimize=ReleaseSafe` the same consumer compiles, links and
+runs (`consumer ok enc=3 dec=960 version=libopus 1.5.2`). The in-repo example links only
+because the build system supplies the sanitizer runtime for artifacts it builds itself.
+
+B5 says "C code includes `<opus/opus.h>`, links `libopus.a`"; T3 says "compiles with `zig cc`,
+links the static library". Both hold only for the in-tree example and only in non-Debug modes.
+
+**Required:** set `sanitize_c = false` on the C module (upstream C code is not written to be
+UBSan-clean, and a shipped static library should not require the consumer to link Zig's
+sanitizer runtime), or make the installed artifact explicitly opt-in/opt-out and document it in
+the README build section. Add a test/step that compiles an external-style consumer against
+`zig-out/include` + `zig-out/lib/libopus.a` so this cannot regress.
+
+### B3. B-0 deviation (REPORT D1) — accept retroactively, but it needs owner sign-off
+
+The spec is unambiguous: B-0 missing ⇒ stop (§12). The worker proceeded. Mitigating facts,
+which I verified rather than took on trust:
+
+- `git+https://codeberg.org/ziglang/translate-c` is real and is the official ZSF package — the
+  Zig 0.17.0 release notes name it ("`std.Build.Step.TranslateC` is deprecated in favor of an
+  explicit package dependency on official ZSF translate-c package").
+- Tag `2.0.1` → commit `4f5ad374e50d1a98d3da79fa5d3bda9949103bf7` (Codeberg API) — matches the
+  pin in both `build.zig.zon` files. So the hash was not invented.
+
+So the outcome is defensible, but the *process* was not, and the report itself flags it as
+"Flagged for owner confirmation". Keep it flagged; get the answer in writing.
+
+Related, and actionable now: **translate-c 2.0.2 exists** (tag 2.0.2, commit `c1103001…`,
+2026-10-15 — the day after the probe ran). `probe/RESULTS.md`'s candidate list is stale.
+Re-run the probe against 2.0.2 and record it, or record the decision to stay on 2.0.1.
+
+---
+
+## C. Substantive issues (should fix)
+
+### C1. REPORT D7 is a misdiagnosis — the "failed test step" is deterministic and cosmetic
+
+I reproduced it on a cold cache: `zig build cross-check` printed five blocks of the form
+
+```
++- run test test_baseline w
+T2: lookahead=312 max_diff=3075 …
+failed command: ./.zig-cache/o/…/test_baseline … --listen=-
+```
+yet the final summary was `66/66 steps succeeded; 45/45 tests passed` and **exit code 0**.
+
+Minimal repro (2-line project, one *passing* test that calls `std.debug.print`):
+
+```
+install
++- run test w
+diagnostic line
+failed command: ./.zig-cache/o/…/test … --listen=-
+EXIT=0
+```
+
+Cause, from the Zig 0.17 sources: `Maker/Step/Run.zig` sets `result_failed_command`
+unconditionally before spawning and only clears it in the `has_side_effects` path (see the
+comment at `Run.zig:734`); `Maker.zig` prints the step's stderr "no matter the result", and
+`printStepFailure`'s fallback branch emits the literal `" w"`. So: **any test step that writes
+to stderr and actually runs (i.e. is not cached) prints this block, and the build still
+succeeds.** It is not a race, not a "test-server failure", and re-running doesn't "fix" it —
+the step is just cached the second time.
+
+The worker's conclusion ("not a defect in this project's tests") is right; the explanation and
+the "five consecutive runs all pass" framing are not. **Fix:** stop printing diagnostics from
+tests (put the measured numbers in the README, or gate the print behind an option), and rewrite
+D7 with the correct mechanism so the next person doesn't chase a phantom race.
+
+### C2. `build.zig.zon` `.paths` omits `third_party/`
+
+```zig
+.paths = .{ "build.zig", "build.zig.zon", "build", "src", "c", "tests", "README.md", "doc" };
+```
+A fetched copy of this package has no `third_party/opus/`, so `checkSourceAccounting` fails with
+"vendored tree not found" and no source can be compiled. Add `"third_party"` (excluding `probe`
+is correct — the main build must not reference it, and it doesn't).
+
+### C3. T2's tolerance is close to vacuous, and it only checks one channel
+
+- `T2_MAX_DIFF = 8000` against a signal of **amplitude 10000**. A codec that returned near-silence
+  would still pass. Measured value is 3075; the stale binary still in `.zig-cache`
+  (`o/925e79dc…/test`) prints `threshold 1000` and **fails** — i.e. the threshold was raised 8×
+  after a failure. The spec leaves T2's threshold open, but a jump that large needs justification
+  in the report, and 8000 is not defensible on its face. Tighten to ~4000 (measured + ~30%).
+- The comparison uses `pcm_in[i * CHANNELS]` vs `r.decoded[(la + i) * CHANNELS]` — **left channel
+  only**. T8's `snrDb` correctly walks both channels; T2 should too. A channel-inversion or
+  right-channel-only bug would pass T2 today.
+
+### C4. T4 is thinner than the spec's intent, and the passing cases I probed are untested
+
+T4 covers bad sample rate, bad channel count, bad frame size, and a too-small decode buffer. It
+does not cover: `pcm.len % channels != 0`, a corrupt packet (`InvalidPacket`), or the empty-packet
+PLC path the spec explicitly names ("An empty packet triggers packet loss concealment"). I added
+these to a scratch copy and they all behave correctly — which is exactly why they should be
+permanent tests rather than a reviewer's ad-hoc checks.
+
+### C5. For non-host targets the Zig side is never compiled
+
+In `build()`, `opus_c` (translate-c module) and `opus_mod` (the wrapper) are created for the
+requested target, but for a non-host target nothing depends on them: no tests (correct per spec),
+no C example import, no cross-check. The aarch64 build therefore only compiles the C library and
+the C example (7 steps). G2 is still satisfied because the *probe* compiles `test_opus.zig` for
+aarch64 — but the main build gives no signal that `src/opus.zig` type-checks against the
+aarch64-translated header. Add an aarch64 compile-only artifact for the wrapper, and consider an
+`aarch64-check` step that automates the `readelf -h` / NEON-object / link checks the REPORT
+currently performs by hand (T1 asks for that evidence; it is currently manual and therefore
+unrepeatable).
+
+### C6. Include-path documentation contradicts the code
+
+- `c/main.c`'s own header comment: *"includes `<opus/opus.h>`"*; the code: `#include <opus.h>`.
+- `build.zig`'s `buildCExample` comment: *"includes `<opus/opus.h>`, resolved against the
+  library's emitted include tree"*; the code adds `third_party/opus/include` as the include dir.
+
+D4 admits the deviation, but the comments still assert the opposite of what the code does, and
+spec §9/B5 says C code includes `<opus/opus.h>`. I confirmed the installed layout *does* support
+the canonical form (`zig cc -I zig-out/include` + `#include <opus/opus.h>` works in
+ReleaseFast/ReleaseSafe). Make the example use `<opus/opus.h>` against the emitted include tree —
+it is one include-path change and it removes the discrepancy between the deliverable's contract,
+its documentation, and its own example.
+
+### C7. REPORT §13 date is wrong
+
+REPORT is dated **2026-07-10**; the plan is dated 2026-10-14 and every file in the tree is
+mtime 2026-10-14/15. A report that predates its own spec by three months undermines the audit
+trail — fix the date (see also B1: the one other date-like factual claim in §1 is also wrong).
+
+### C8. D2's `src/custom.c` attribution is wrong (repeated in `tests/cross_runner.zig`)
+
+`src/custom.c` does not exist in 1.5.2. The real situation, which I checked:
+`opus_custom_encoder_create`/`opus_custom_decoder_create` are `#ifdef CUSTOM_MODES`-guarded in
+`celt/celt_encoder.c:148` / `celt/celt_decoder.c:179` (hence correctly absent), while
+`opus_custom_mode_create`, `opus_custom_encoder_ctl`, `opus_custom_decoder_ctl` **are** exported
+from the core TUs. The forbidden-symbol check passes as claimed, but D2's prose is
+self-contradictory (it says these are "defined unconditionally" and then lists the create
+functions as forbidden) and cites a non-existent file in two places. Also worth stating
+explicitly in the README that `opus_custom_mode_create`/`*_ctl` remain present.
+
+---
+
+## D. Minor / nits
+
+1. `build.zig`'s header comment advertises `zig build run test`; there is no `test` step
+   (`error: no such step: test`). Either add a real `test` step (nice: it makes C1's fix
+   trivial) or fix the comment.
+2. No VCS in the workspace (`.git` absent), so AC-1's "`probe/RESULTS.md` is committed" cannot
+   be verified, and `.zig-cache/`, `zig-out/`, `zig-pkg/` sit in the tree with no `.gitignore`.
+   Note `zig-pkg/` *should* be committed (it is what makes the build offline-capable);
+   `.zig-cache/` and `zig-out/` should not.
+3. `src/mapping_matrix.c` is in `core` but is only referenced by multistream/projection — an
+   S5 trimming candidate (upstream keeps it in `OPUS_SOURCES`, so this is harmless, but S5 asks
+   for evidence-driven trimming and none was recorded either way).
+4. T1's `nm`/`ldd` artifact checks run only inside `cross-check`, never for a plain
+   `zig build` host archive. Cheap to add.
+5. Probe C3 and C5 are manual (RESULTS.md says "inspected the emitted `opus_c.zig`"; warnings are
+   only "shown"). Since RESULTS.md is the audit trail for the pin, automate both: grep the emitted
+   module for the macro shape, and fail the probe step if translate-c emits any warning. C1/C2 are
+   built but not run — acceptable under "compile-only", but say so in the step name.
+6. `mapError` maps unknown negative codes to `InternalError`; README says codes map "1:1". Fine,
+   but state the fallback.
+7. `tests/signal.zig` documents the packet-file framing as big-endian (that's the *hash* framing)
+   while `tests/harness.zig` uses little-endian on disk. Both correct, easy to misread.
+
+---
+
+## E. Requested actions
+
+**Must (before acceptance)**
+1. Correct REPORT §1; raise S1 (opus 1.6/1.6.1 exist) to the owner and record the decision
+   (re-pin to 1.6.1 or an explicit waiver). (B1)
+2. Make the installed `libopus.a` linkable by an external C consumer in the default build, and
+   add a step/test that proves it. (B2)
+3. Owner sign-off on the translate-c URL/name (B-0), and re-probe or record a decision for 2.0.2. (B3)
+4. Fix REPORT D7's explanation (deterministic cosmetic artifact, not a race) and remove the test
+   `debug.print` that triggers it. (C1)
+
+**Should**
+5. Add `"third_party"` to `.paths`. (C2)
+6. Tighten `T2_MAX_DIFF` (~4000) with a justification of the 1000→8000 change; check both channels
+   in T2. (C3)
+7. Add the missing T4 cases (`pcm.len % channels`, corrupt packet, empty-packet PLC). (C4)
+8. Compile the wrapper/`opus_c` for aarch64; automate the aarch64 artifact checks. (C5)
+9. Make `c/main.c` use `<opus/opus.h>` and fix the two lying comments. (C6)
+10. Fix the REPORT date and the `src/custom.c` attribution in D2 and `cross_runner.zig`. (C7, C8)
+
+**Nice**
+11. `zig build test` step; `.gitignore` + commit `zig-pkg/`; automate probe C3/C5; run the nm/ldd
+    checks on the host archive; consider dropping `src/mapping_matrix.c` from `core`.
+
+---
+
+## F. Reproduction commands (reviewer)
+
+```sh
+# upstream integrity
+curl -sL https://downloads.xiph.org/releases/opus/opus-1.5.2.tar.gz | sha256sum   # 65c1d2f7…7ce1
+tar xzf opus-1.5.2.tar.gz && diff -r opus-1.5.2 third_party/opus                 # no differences
+curl -sL https://downloads.xiph.org/releases/opus/ | grep -oE 'opus-1\.[0-9.]+\.tar\.gz'  # 1.6, 1.6.1
+
+# clean, cold, offline
+tar cf - --exclude=.zig-cache --exclude=zig-out . | (tar xf -)                   # into a fresh dir
+unshare -rn bash -c 'cd <fresh> && ZIG_GLOBAL_CACHE_DIR=/tmp/offline-cache zig build'   # exit 0
+
+# suites
+zig build                                   # 9/9
+zig build cross-check --summary all         # 66/66 steps, 45/45 tests
+zig build -Dtarget=aarch64-linux-gnu        # 138 objects, 6 NEON, AArch64 C example
+zig build -Dcpu=x86_64_v{2,3,4}             # 141 / 144 / 144 objects
+
+# external consumer (fails in Debug, OK in ReleaseFast/ReleaseSafe)  -> finding B2
+zig cc -O2 -I zig-out/include consumer.c zig-out/lib/libopus.a -lm
+
+# SIMD dispatch is live
+nm --undefined-only $(find .zig-cache -name 'libopus_v3.a'|head -1) | grep -E 'avx2|sse4_1'
+
+# cosmetic "failed command" artifact (Zig 0.17), reproducible with one passing test
+#   test "ok" { std.debug.print("x\n", .{}); }   ->  "+- run test w" + "failed command: …", exit 0
+```

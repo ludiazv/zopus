@@ -1,0 +1,6 @@
+# Build artifacts (regenerable). zig-pkg/ is deliberately kept tracked as
+# the offline source of the pinned translate_c package (root and probe).
+.zig-cache/
+zig-out/
+probe/.zig-cache/
+probe/zig-out/
