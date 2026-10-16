@@ -208,12 +208,15 @@ top-level decoder CTL returns `OPUS_UNIMPLEMENTED` for it; unchanged in
 
 ## 8. Source-file accounting summary
 
-261 `.c`/`.s` files in the pinned 1.6.1 tree (1.5.2: 254; exactly the 7
-files the plan predicted, all new); every one is in exactly one build
-group or in the excluded list (enforced at build time by
+262 source files (`.c`/`.s`/`.S`) in the pinned 1.6.1 tree (1.5.2: 254;
+exactly the 7 files the plan predicted, all new); every one is in exactly
+one build group or in the excluded list (enforced at build time by
 `checkSourceAccounting`, which fails the build on any unaccounted file —
 the S3 gate passed after the 7 exclusions were added, hard-stop #2 not
-triggered, hard-stop #3 not triggered: no new file went into core):
+triggered, hard-stop #3 not triggered: no new file went into core). The
+walk is case-sensitive and covers `.c`, `.s`, and `.S`; the tree's one
+uppercase file, `celt/arm/celt_pitch_xcorr_arm-gnu.S` (32-bit ARM GNU-as
+assembly, not built for our targets), is in the excluded list:
 
 | Group | Files | Notes |
 |---|---|---|
@@ -222,7 +225,7 @@ triggered, hard-stop #3 not triggered: no new file went into core):
 | `x86_sse4_1` | 6 | `celt/x86/{celt_lpc_sse4_1,pitch_sse4_1}.c`, `silk/x86/{NSQ_sse4_1,NSQ_del_dec_sse4_1,VAD_sse4_1,VQ_WMat_EC_sse4_1}.c` |
 | `x86_avx2` | 3 | `celt/x86/pitch_avx.c`, `silk/x86/NSQ_del_dec_avx2.c`, `silk/float/x86/inner_product_FLP_avx2.c`; flags `-mavx2 -mfma -mavx` (upstream AVX2_FLAGS) |
 | `aarch64_neon` | 6 | NEON intrinsics (no `.s` files); always on for aarch64 |
-| excluded | 111 | 1.5.2's 104 exclusions plus the 7 new 1.6.1 files: `celt/mini_kfft.c` (LPCNet/QEXT support, gate off), `celt/tests/test_unit_mini_kfft.c` (unit test), `dnn/bbwenet_data.c` (DRED model data, gate off), `dnn/bwe_demo.c` / `dnn/dred_compare.c` (demos), `src/qext_compare.c` (QEXT demo, gate off), `tests/test_opus_custom.c` (upstream test) — each with a one-line reason in `build/sources.zig` |
+| excluded | 112 | 1.5.2's 104 exclusions plus the 7 new 1.6.1 files: `celt/mini_kfft.c` (LPCNet/QEXT support, gate off), `celt/tests/test_unit_mini_kfft.c` (unit test), `dnn/bbwenet_data.c` (DRED model data, gate off), `dnn/bwe_demo.c` / `dnn/dred_compare.c` (demos), `src/qext_compare.c` (QEXT demo, gate off), `tests/test_opus_custom.c` (upstream test) — each with a one-line reason in `build/sources.zig` — plus `celt/arm/celt_pitch_xcorr_arm-gnu.S` (32-bit ARM GNU-as assembly; the uppercase `.S` was invisible to the original case-sensitive `.c`/`.s` walk, so the guard now covers `.S` as well; 262/262 files accounted for) |
 
 Build-time totals (unchanged from 1.5.2): baseline x86 = 135 objects,
 v2 = 141, v3/v4 = 144, reference = 132, aarch64 (NEON) = 138, aarch64
@@ -354,19 +357,29 @@ prevention: the default build now compiles and runs
 `c/external_consumer.c` with `zig cc` against the library archive outside
 the build graph, and `cross-check` does the same per variant (T3-ext).
 A UBSan-instrumented, non-installed archive remains available for CI via
-`zig build -Dubsan` (922 `__ubsan_*` references in 1.6.1, same as 1.5.2).
+`zig build -Dubsan` (987 `__ubsan_*` references in 1.6.1 vs 922 in 1.5.2;
+the +65 are references to the new handler
+`__ubsan_handle_builtin_unreachable` — 1.6.1 added
+`__builtin_unreachable()` calls; distinct handlers 13 → 14).
 
 **D9 — ENABLE_HARDENING (decision executed at the 1.6.1 re-pin).**
 Decision (made during the 1.5.2 review, executed in M3): **define
 `ENABLE_HARDENING`** in the generated config.h. Rationale: it is the
 upstream default in both build systems (CMake `OPUS_HARDENING=ON`,
-autotools `--enable-hardening` yes), and 1.6.1 contains "Fix pseudostack
-when hardening is disabled" - i.e. the un-hardened path is the less-tested
-one. It was deliberately not defined in the 1.5.2 baseline, because
-changing stack behavior there would have invalidated the frozen
-`doc/BASELINE-1.5.2.md` numbers. Measured side effect of hardening: two
-new exports (`celt_fatal`, `validate_celt_decoder`) and no change to the
-C-example hashes (see §A/B attribution).
+autotools `--enable-hardening` yes), so the hardened path is the one
+upstream ships and tests. It was deliberately not defined in the 1.5.2
+baseline, because changing stack behavior there would have invalidated the
+frozen `doc/BASELINE-1.5.2.md` numbers. Measured side effect of hardening:
+two new exports (`celt_fatal`, `validate_celt_decoder`) and no change to
+the C-example hashes (see §A/B attribution). Precision note (final
+review): this build configures `VAR_ARRAYS`, so the pseudostack branch of
+`celt/stack_alloc.h` — including the `CELT_FATAL("pseudostack overflow")`
+check and the 1.6.1 "Fix pseudostack when hardening is disabled" commit —
+is not compiled here (preprocessing `celt_decoder.c` with the real flags
+yields 0 occurrences of "pseudostack overflow"; no object in the archive
+contains that string). What hardening actually buys in this build is
+decoder input validation (`validate_celt_decoder`,
+`validate_opus_decoder`) plus `celt_fatal`.
 
 **D10 — 24-bit API exported but not wrapped (owner decision W1).**
 The 1.6.1 archive exports `opus_encode24`/`opus_decode24` (and
@@ -401,15 +414,15 @@ Attribution: **V** = libopus version change, **H** = hardening (D9),
 | aarch64-check | 5/5 | 5/5 | — | — |
 | Host suite | 12/12 | 17/17 | +5 tests | T (M6: T9, T10×2, T11, 1-byte-out) |
 | Cross-check per-variant tests | 60/60 | 85/85 | +25 | T (17-test suite × 5 variants) |
-| Export count (`nm --defined-only --extern-only`) | 371 | 388 | +17 new / −1 removed | V (+16) + H (+2); removed: `skip_extension` (matches plan W5 exactly) |
-| Archive size (Debug, baseline) | 1,815,110 B | 1,953,584 B | +7.63% | V+H (plan's +3.4% came from the reviewer's spike with an unrecorded configuration; the controlled same-configuration A/B measures +7.63%) |
-| `__ubsan_*` refs in `-Dubsan` archive | 922 | 922 | — | — |
+| Export count (`nm --defined-only --extern-only`) | 371 | 388 | +18 new / −1 removed | V (+16) + H (+2); removed: `skip_extension` (matches plan W5 exactly) |
+| Archive size (Debug, baseline) | 1,815,110 B | 1,953,584 B | +7.63% | V+H (plan's +3.4% came from the reviewer's spike with an unrecorded configuration; the controlled same-configuration A/B measures +7.63%. Variance note: ±0.2% between machines from build paths embedded in debug info — an independent review measured 1,951,344 B / +7.49% from a /tmp clone) |
+| `__ubsan_*` refs in `-Dubsan` archive | 922 | 987 | +65 | V (new handler `__ubsan_handle_builtin_unreachable`; distinct handlers 13 → 14) |
 | `__ubsan_*` refs in installed Debug archive | 0 | 0 | — | — (D8 fix intact) |
 | translate_c pin | 2.0.1 | 2.0.2 | +0.0.1 | T (M4; probed green on 1.6.1 headers, C3/C5 automated) |
 | config.h | (1.5.2 set) | + `ENABLE_HARDENING`; `ENABLE_OSCE_BWE`/`ENABLE_QEXT`/`ENABLE_RES24`/`ENABLE_OPUS_CUSTOM_API`/`HAVE_ELF_AUX_INFO` deliberately undefined | — | H (D9) + M3.1 |
 | `opus_check_*` rename | `__opus_check_*` | `opus_check_*` (105 refs, 0 remnants) | — | V (C3, automated) |
 
-New 1.6.1 exports by attribution (17 new / 1 removed):
+New 1.6.1 exports by attribution (18 new / 1 removed):
 - **V (16):** 24-bit API `opus_encode24`, `opus_decode24`,
   `opus_decoder_dred_decode24`; 24-bit support `downmix_int24`,
   `mapping_matrix_multiply_channel_in_int24`,
@@ -422,6 +435,16 @@ New 1.6.1 exports by attribution (17 new / 1 removed):
 - **H (2):** `celt_fatal`, `validate_celt_decoder` (measured in M3: the
   pre-hardening 1.6.1 archive had 386 exports = 371 + 16 − 1).
 - **Removed (1):** `skip_extension`.
+
+Internal-symbol leakage note (plan W5, flagged in final review): 7 of the
+18 new exports are declared only in `src/opus_private.h` —
+`opus_extension_iterator_init/next/find/reset/set_frame_max` and
+`opus_packet_extensions_count_ext` / `opus_packet_extensions_parse_ext`.
+They are internal API, not part of the public `opus.h` surface, but they
+are exported (undefined-resolvable) from the static archive. That is
+upstream 1.6.1 behavior (the functions are non-static and the archive
+exports all defined externs); recorded here so a future consumer does not
+mistake them for public API.
 
 Hard-stop audit (doc/plan-1.6.1.md §10): #1 object counts — held; #2 S3
 accounting — held (7 exclusions added, check green); #3 new file into

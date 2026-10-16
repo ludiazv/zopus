@@ -35,6 +35,11 @@ zig build cross-check              # all x86 variants + reference, T1/T3/T3-ext/
 zig build -Dubsan                  # UBSan-instrumented, non-installed archive (CI)
 ```
 
+Do not run two `zig build` invocations concurrently in the same worktree
+and cache — they race on `.zig-cache` and can produce spurious failures
+(e.g. a false translate-c "1 errors" step failure) that disappear on a
+serial rerun. Use separate clones/worktrees for parallel builds.
+
 Outputs: `zig-out/lib/libopus.a`, `zig-out/bin/opus_c_example`, and the
 installed public headers (`zig-out/include/opus/*.h`).
 

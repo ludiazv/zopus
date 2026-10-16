@@ -309,6 +309,7 @@ pub const excluded: []const struct { []const u8, []const u8 } = &.{
     .{ "celt/arm/celt_fft_ne10.c", "NE10 backend; excluded (S4, X6)" },
     .{ "celt/arm/celt_mdct_ne10.c", "NE10 backend; excluded (S4, X6)" },
     .{ "celt/arm/celt_pitch_xcorr_arm.s", "32-bit ARM assembly; not built for aarch64 (S4)" },
+    .{ "celt/arm/celt_pitch_xcorr_arm-gnu.S", "32-bit ARM assembly (GNU as, 1.6.1 rename); not built for aarch64 (S4)" },
     .{ "celt/x86/x86_celt_map.c", "RTCD dispatch map; RTCD is disabled (X6)" },
     .{ "celt/x86/x86cpu.c", "RTCD CPU detection; RTCD is disabled (X6)" },
     // --- demos and tools (celt) ---

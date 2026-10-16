@@ -525,7 +525,7 @@ fn checkSourceAccounting(b: *std.Build) ![]const u8 {
     defer walker.deinit();
     var entry = walker.next(io) catch |err| switch (err) {
         // A subdirectory we cannot open (permissions) cannot hide a
-        // top-level .c/.s file; skip it.
+        // top-level .c/.s/.S file; skip it.
         error.AccessDenied => null,
         else => return err,
     };
@@ -533,7 +533,9 @@ fn checkSourceAccounting(b: *std.Build) ![]const u8 {
         const e = entry.?;
         const path = e.path;
         if (e.kind == .file and
-            (std.mem.endsWith(u8, path, ".c") or std.mem.endsWith(u8, path, ".s")))
+            (std.mem.endsWith(u8, path, ".c") or
+                std.mem.endsWith(u8, path, ".s") or
+                std.mem.endsWith(u8, path, ".S")))
         {
             if (!grouped.contains(path) and !excluded.contains(path)) {
                 return sourceError("file {s} is in neither a build group nor the excluded list (S3)", .{path});
