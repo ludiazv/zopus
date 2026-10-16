@@ -23,8 +23,6 @@ const std = @import("std");
 const sources = @import("build/sources.zig");
 const Translator = @import("translate_c").Translator;
 
-const LIBOPUS_VERSION = "1.5.2";
-
 /// S3: the vendored tree root, relative to the build root. Paths in
 /// build/sources.zig are relative to this directory.
 const tree_root = "third_party/opus";
@@ -55,7 +53,9 @@ pub fn build(b: *std.Build) !void {
     const translate_c = b.dependency("translate_c", .{});
 
     // S3: every .c/.s file in the vendored tree must be accounted for.
-    try checkSourceAccounting(b);
+    // M1.4: the version string is derived from the vendored tree
+    // (third_party/opus/package_version), never hardcoded.
+    const version = try checkSourceAccounting(b);
 
     // -Dubsan: build-only mode. Produce a UBSan-instrumented, non-installed
     // archive for CI (upstream's changelog is full of UBSan-found fixes; this
@@ -75,6 +75,7 @@ pub fn build(b: *std.Build) !void {
             .simd_enabled = simd_enabled,
             .optimize = optimize,
             .ubsan = true,
+            .version = version,
         });
         // The Compile step only emits the archive when something requests
         // it; `ar t` materializes it in the cache and lists its contents as
@@ -96,6 +97,7 @@ pub fn build(b: *std.Build) !void {
         .simd_enabled = simd_enabled,
         .optimize = optimize,
         .ubsan = false,
+        .version = version,
     });
 
     // B8: raw Zig module generated from the vendored public header.
@@ -179,7 +181,7 @@ pub fn build(b: *std.Build) !void {
     // Cross-variant checks: x86_64 host only (spec §10: aarch64 is
     // compile and link only; nothing runs there).
     if (target.result.cpu.arch == .x86_64 and target.result.os.tag == .linux) {
-        try buildCrossCheck(b, translate_c, optimize, lib);
+        try buildCrossCheck(b, translate_c, optimize, lib, version);
     }
 }
 
@@ -196,6 +198,7 @@ const LibOptions = struct {
     simd_enabled: bool,
     optimize: std.builtin.OptimizeMode,
     ubsan: bool,
+    version: []const u8,
 };
 
 fn buildLibopus(b: *std.Build, opts: LibOptions) *std.Build.Step.Compile {
@@ -218,7 +221,7 @@ fn buildLibopus(b: *std.Build, opts: LibOptions) *std.Build.Step.Compile {
     // are defined. X2: the level's PRESUME/MAY_HAVE macros plus the
     // stack-allocation macro (VAR_ARRAYS; the pinned tree accepts it and Zig's
     // C compiler supports VLAs on both supported targets).
-    const cfg = b.addConfigHeader(.{ .style = .blank, .include_path = "config.h" }, configValues(level));
+    const cfg = b.addConfigHeader(.{ .style = .blank, .include_path = "config.h" }, configValues(level, opts.version));
     c_mod.addConfigHeader(cfg);
 
     // B3: include paths follow upstream 1.5.2 CMakeLists.txt: the public
@@ -270,10 +273,12 @@ fn addGroup(b: *std.Build, c_mod: *std.Build.Module, group: []const u8, level: s
 
 /// X2: config.h contents per selected level. `void` fields render as a bare
 /// `#define NAME`; `?void` fields are absent (undefined) when null.
-fn configValues(level: sources.Level) struct {
+fn configValues(level: sources.Level, version: []const u8) struct {
     HAVE_CONFIG_H: void = {},
     OPUS_BUILD: void = {},
-    PACKAGE_VERSION: []const u8 = LIBOPUS_VERSION,
+    /// M1.4: derived from third_party/opus/package_version at configure
+    /// time (checkSourceAccounting); never hardcoded.
+    PACKAGE_VERSION: []const u8,
     VAR_ARRAYS: void = {},
     /// Suppresses the "compiling without optimization" #pragma message in
     /// debug builds (defined exactly for this purpose upstream).
@@ -290,6 +295,7 @@ fn configValues(level: sources.Level) struct {
     OPUS_ARM_PRESUME_NEON_INTR: ?void = null,
 } {
     return .{
+        .PACKAGE_VERSION = version,
         .OPUS_X86_MAY_HAVE_SSE = mayHave(level, .{ .x86_sse2, .x86_sse4_1, .x86_avx2 }),
         .OPUS_X86_PRESUME_SSE = mayHave(level, .{ .x86_sse2, .x86_sse4_1, .x86_avx2 }),
         .OPUS_X86_MAY_HAVE_SSE2 = mayHave(level, .{ .x86_sse2, .x86_sse4_1, .x86_avx2 }),
@@ -439,7 +445,7 @@ fn buildAarch64Check(b: *std.Build, optimize: std.builtin.OptimizeMode) !*std.Bu
 // S3: source-file accounting.
 // ---------------------------------------------------------------------------
 
-fn checkSourceAccounting(b: *std.Build) !void {
+fn checkSourceAccounting(b: *std.Build) ![]const u8 {
     const allocator = b.allocator;
 
     // All grouped files, keyed by path.
@@ -505,6 +511,42 @@ fn checkSourceAccounting(b: *std.Build) !void {
     // Grouped/excluded entries must exist in the tree.
     try assertAllExist(io, grouped, "build group");
     try assertAllExist(io, excluded, "excluded list");
+
+    // M1.4: derive PACKAGE_VERSION from the vendored tree's package_version
+    // file (PACKAGE_VERSION="X.Y.Z"). A hardcoded constant would let a stale
+    // build.zig make the library report the wrong version through
+    // opus_get_version_string().
+    const pv = root.readFileAlloc(io, "package_version", allocator, .unlimited) catch |err|
+        return sourceError("cannot read {s}/package_version: {s}", .{ tree_root, @errorName(err) });
+    defer allocator.free(pv);
+    const marker = "PACKAGE_VERSION=\"";
+    const start = std.mem.indexOfPos(u8, pv, 0, marker) orelse
+        return sourceError("package_version does not define PACKAGE_VERSION", .{});
+    const after = start + marker.len;
+    const end = std.mem.indexOfScalarPos(u8, pv, after, '"') orelse
+        return sourceError("package_version: unterminated PACKAGE_VERSION", .{});
+    const raw = pv[after..end];
+    if (!isXyzVersion(raw)) {
+        return sourceError("package_version: PACKAGE_VERSION {s} is not X.Y.Z", .{raw});
+    }
+    return allocator.dupe(u8, raw);
+}
+
+fn isXyzVersion(s: []const u8) bool {
+    var part: u32 = 0;
+    var digits: u32 = 0;
+    for (s) |c| {
+        if (c == '.') {
+            if (part == 2 or digits == 0) return false;
+            part += 1;
+            digits = 0;
+        } else if (c >= '0' and c <= '9') {
+            digits += 1;
+        } else {
+            return false;
+        }
+    }
+    return part == 2 and digits > 0;
 }
 
 fn assertAllExist(io: std.Io, map: anytype, what: []const u8) !void {
@@ -546,7 +588,7 @@ const x8664_variants = [_]Variant{
     .{ .name = "reference", .cpu_model = std.Target.Cpu.Model.baseline(.x86_64, linux_os), .simd_enabled = false },
 };
 
-fn buildCrossCheck(b: *std.Build, translate_c: *std.Build.Dependency, optimize: std.builtin.OptimizeMode, main_lib: *std.Build.Step.Compile) !void {
+fn buildCrossCheck(b: *std.Build, translate_c: *std.Build.Dependency, optimize: std.builtin.OptimizeMode, main_lib: *std.Build.Step.Compile, version: []const u8) !void {
     const cross = b.step("cross-check", "Build all x86_64 SIMD levels + the -Dsimd=off reference; run their tests and the T3/T3-ext/T7/T8 cross-build checks.");
 
     const runner_exe = b.addExecutable(.{
@@ -585,6 +627,7 @@ fn buildCrossCheck(b: *std.Build, translate_c: *std.Build.Dependency, optimize: 
             .simd_enabled = variant.simd_enabled,
             .optimize = optimize,
             .ubsan = false,
+            .version = version,
         });
         const opus_c = translateOpusHeader(b, translate_c, target, optimize);
         const opus_mod = b.createModule(.{
