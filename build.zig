@@ -283,6 +283,31 @@ fn configValues(level: sources.Level, version: []const u8) struct {
     /// Suppresses the "compiling without optimization" #pragma message in
     /// debug builds (defined exactly for this purpose upstream).
     OPUS_WILL_BE_SLOW: void = {},
+    /// D9 (owner decision, 2026-10-16): defined to match the upstream
+    /// defaults (CMake OPUS_HARDENING=ON, autotools --enable-hardening
+    /// yes). Adds the pseudostack overflow check and input-validation
+    /// assertions; 1.6.1 contains "Fix pseudostack when hardening is
+    /// disabled", so the un-hardened path is the less-tested one.
+    /// Side effect: celt.c (CELT_C) then compiles celt_fatal, adding one
+    /// export to the archive (recorded in the W5 A/B).
+    ENABLE_HARDENING: void = {},
+    /// 1.6.1 config.h.in macros, all deliberately undefined (M3.1),
+    /// rendered as /* #undef X */ by the .blank config style:
+    ///  - ENABLE_QEXT off: 96 kHz stays rejected (W3, T10).
+    ///  - ENABLE_OSCE_BWE off: the new BWE module is not compiled
+    ///    (CMake default OPUS_OSCE=OFF).
+    ///  - ENABLE_RES24 off: matches the CMake build (autotools defaults
+    ///    it on, but it only affects fixed-point internal resolution,
+    ///    which this float build does not compile).
+    ///  - ENABLE_OPUS_CUSTOM_API off: keeps opus_custom.h contents out
+    ///    (#if defined(CUSTOM_MODES) || defined(ENABLE_OPUS_CUSTOM_API)).
+    ///  - HAVE_ELF_AUX_INFO off: correct for Linux/glibc (used only in
+    ///    celt/arm/armcpu.c, which is excluded).
+    ENABLE_OSCE_BWE: ?void = null,
+    ENABLE_QEXT: ?void = null,
+    ENABLE_RES24: ?void = null,
+    ENABLE_OPUS_CUSTOM_API: ?void = null,
+    HAVE_ELF_AUX_INFO: ?void = null,
     OPUS_X86_MAY_HAVE_SSE: ?void = null,
     OPUS_X86_PRESUME_SSE: ?void = null,
     OPUS_X86_MAY_HAVE_SSE2: ?void = null,
