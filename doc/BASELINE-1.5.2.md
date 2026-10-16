@@ -101,7 +101,10 @@ zig build aarch64-check -Dtarget=aarch64-linux-gnu
 zig build -Dubsan              # instrumented, non-installed archive
 ```
 
-## Migration checklist (1.6.1 re-pin, milestone M6)
+## Migration checklist (the 1.6.1 re-pin - doc/plan-1.6.1.md M1-M8)
+
+This checklist is a subset of doc/plan-1.6.1.md §11 (acceptance
+criteria); §11 is authoritative.
 
 - [ ] New tarball + SHA-256 recorded from tool output (`sha256sum` /
       `zig fetch`), never hand-written.
@@ -111,5 +114,7 @@ zig build -Dubsan              # instrumented, non-installed archive
 - [ ] Full matrix above re-run; every row diffed against this document;
       deltas explained or investigated.
 - [ ] A/B delta recorded in doc/REPORT.md.
-- [ ] translate-c probe re-run only if the pin changes (2.0.2 was
-      released after the original probe; see doc/REPORT.md D1).
+- [ ] translate-c probe re-run against the 1.6.1 headers regardless of the
+      pin (plan M4.1/M4.2): 1.6.1 renamed __opus_check_* -> opus_check_*,
+      which is the C3 surface. 2.0.2 already probed green by the reviewer
+      (plan M4.3) -> adopt it.

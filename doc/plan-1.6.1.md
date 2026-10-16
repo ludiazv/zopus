@@ -166,6 +166,15 @@ fixed-point, or RTCD. They stay compiled out.
 - **M4.3** Re-check the candidate list: translate-c **2.0.2** exists (2026-10-15). Probe it
   newest-first per spec v1.2 §1A and record the result; staying on 2.0.1 must be a recorded
   decision, not an unexamined default.
+  **[measured by reviewer, 2026-10-16 — do not re-derive, re-verify]** 2.0.2 is commit
+  `c11030012dc325d446474d17b78c242fd1d622ec`, package hash
+  `translate_c-2.0.2-Q_BUWvBNBwBgPKQJPblip6M7AHNK_IPNPmyv4rSIQMQc`. Against the **1.6.1** headers
+  it passes C1/C2/C4 on x86_64 and aarch64, C3 emits `opus_check_int` (0 `__opus_check` remnants,
+  105 `opus_check_` references), C5 shows no translator warnings. End to end (1.6.1 tree +
+  2.0.2): host suite, all five cross-check variants and aarch64 (138 objects, 6 NEON) pass, with
+  T8 SNR 20.60/20.60/20.61/20.61/20.60 — identical to 2.0.1, i.e. the translate-c version does not
+  affect codegen. **Decision: adopt 2.0.2** (spec §1A: newest-first, stop on first pass); keep
+  2.0.1 documented as the fallback.
 - **M4.4** Automate C3 and C5 in `probe/build.zig` (grep the emitted module for the macro shape;
   fail on translate-c warnings) so the audit trail is reproducible rather than "inspected by
   hand".
@@ -325,10 +334,24 @@ measured against a known-good baseline. Status as of 2026-10-16 (checked in the 
 
 | # | Prerequisite | Verification (must all pass) | Status 2026-10-16 |
 |---|---|---|---|
-| **P0** | REPORT §1 no longer asserts a false verification result | `grep -n "no newer stable" doc/REPORT.md` → no match; §1 names 1.6 / 1.6.1, the missed S1 stop condition, and the owner directive; report date not earlier than spec v1.2's date | ❌ **still open** — §1 line 10 still reads "no newer stable release exists" (the date *was* corrected to 2026-10-16) |
-| **P1** | Review fix pass on 1.5.2 (B2, C1, C2, C3, C4, hardening decision) | see checks below | ✅ **verified by reviewer 2026-10-16** (evidence below) — except the hardening decision, not addressed |
-| **P2** | Baseline recorded on 1.5.2 after the fix pass | `doc/BASELINE-1.5.2.md` exists, produced by P2.2's commands, cold cache, offline | ❌ **still open** — file absent |
-| **P3** | VCS exists, so §13's rollback is real | `git log --oneline` shows a commit holding the P1 state | ❌ **still open** — no `.git`; §13 assumes a revertable stack |
+| **P0** | REPORT §1 no longer asserts a false verification result | `grep -n "no newer stable" doc/REPORT.md` → no match; §1 names 1.6 / 1.6.1, the missed S1 stop condition, and the owner directive; report date not earlier than spec v1.2's date | ✅ **closed 2026-10-16** — §1 carries an explicit revision note naming 1.6/1.6.1, decision D-A and the baseline doc (the phrase now appears only inside that correction) |
+| **P1** | Review fix pass on 1.5.2 (B2, C1, C2, C3, C4, hardening decision) | see checks below | ✅ **verified by reviewer 2026-10-16** (evidence below); hardening decided as **D9** (define `ENABLE_HARDENING` at the re-pin, deliberately not applied to the frozen baseline) |
+| **P2** | Baseline recorded on 1.5.2 after the fix pass | `doc/BASELINE-1.5.2.md` exists, produced by P2.2's commands, cold cache, offline | ✅ **closed** — 114 lines, all P2.1 rows; reviewer re-ran cross-check in a fresh clone and every printed hash matches the table exactly |
+| **P3** | VCS exists, so §13's rollback is real | `git log --oneline` shows a commit holding the P1 state | ✅ **closed** — `8b8ded4`, tag `baseline-1.5.2`, clean tree, 728 tracked files (228 under `zig-pkg/`); **fresh clone + fresh global cache + `unshare -rn` builds green in 1 m 17 s**, so the tracked `zig-pkg/` really is the offline source |
+
+### Gate closed — two doc defects to fix as M6 step 0
+
+1. `doc/BASELINE-1.5.2.md`'s checklist says "translate-c probe re-run **only if the pin changes**".
+   Wrong: the probe must be re-run against the **1.6.1 headers** regardless (M4.1/M4.2) — 1.6.1
+   renamed `__opus_check_*` → `opus_check_*`, which is exactly the C3 surface, and C2 translates
+   `opus.h` itself. The checklist contradicts this plan; fix the line.
+2. Milestone label collision: REPORT and the baseline doc call the re-pin "milestone M6", but §8 of
+   this plan is "M6 — Tests" and the migration as a whole is M1–M8. Use "the 1.6.1 re-pin
+   (plan-1.6.1.md M1–M8)" or state the mapping explicitly.
+3. The baseline checklist is a subset of §11's acceptance criteria (it omits the 7 new excluded
+   sources, deriving `PACKAGE_VERSION` from `package_version`, the new-macro `#undef` audit, the
+   object-count invariance check, W1/W2, T9/T10/T11 + M6.5b, and the M7 doc rewrite). Point it at
+   §11 rather than implying it is complete.
 
 ### P1 verification results (reviewer, 2026-10-16, independent)
 

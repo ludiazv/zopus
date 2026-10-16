@@ -6,14 +6,15 @@ round 2)
 Status: 1.5.2 baseline complete and frozen (doc/BASELINE-1.5.2.md,
 git tag `baseline-1.5.2`). All acceptance criteria met except where noted
 as a documented deviation (§ Deviations). The 1.6.1 re-pin (owner
-decision D-A) is pending - milestone M6.
+decision D-A) is pending: doc/plan-1.6.1.md M1-M8.
 
 ## 1. libopus version and archive SHA-256
 
 - Version: **1.5.2** (pinned per S1). Revision note: the original draft
   claimed "no newer stable release exists" - that was false: 1.6 and
   1.6.1 exist on downloads.xiph.org/releases/opus/. Per owner decision
-  D-A the project will re-pin to **1.6.1** (milestone M6); the 1.5.2
+  D-A the project will re-pin to **1.6.1** (the 1.6.1 re-pin,
+  doc/plan-1.6.1.md M1-M8); the 1.5.2
   numbers in this report and in `doc/BASELINE-1.5.2.md` are the A/B
   baseline for that migration.
 - Tarball: `opus-1.5.2.tar.gz`
@@ -283,7 +284,8 @@ the build graph, and `cross-check` does the same per variant (T3-ext).
 A UBSan-instrumented, non-installed archive remains available for CI via
 `zig build -Dubsan` (upstream's changelog is full of UBSan-found fixes).
 
-**D9 — ENABLE_HARDENING decision (for the 1.6.1 re-pin, M6).**
+**D9 — ENABLE_HARDENING decision (for the 1.6.1 re-pin,
+doc/plan-1.6.1.md M1-M8).**
 Decision: **define `ENABLE_HARDENING`** in the generated config.h when
 the 1.6.1 re-pin lands. Rationale: it is the upstream default in both
 build systems (CMake `OPUS_HARDENING=ON`, autotools
