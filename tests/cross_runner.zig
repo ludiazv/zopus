@@ -365,7 +365,7 @@ fn t1ArtifactChecks(gpa: std.mem.Allocator, io: std.Io, variants: []const Varian
         // Excluded feature families must not be present (S2/S3).
         //
         // Note on the spec's original T1 wording ("no DRED, OSCE, or
-        // repacketizer symbols"): libopus 1.5.2 makes that literally
+        // repacketizer symbols"): libopus 1.6.1 makes that literally
         // impossible. The opus_dred_* public API stubs are compiled
         // unconditionally into src/opus_decoder.c (bodies are no-ops when
         // ENABLE_DRED is off); src/repacketizer.c is a hard link

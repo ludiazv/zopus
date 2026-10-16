@@ -1,5 +1,12 @@
 # Spec v1.3 (migration): libopus 1.5.2 → 1.6.1
 
+**Migration complete (2026-10-16).** M1-M8 landed as commits
+`e931d50` (M1) → `f42d8c1` (M2) → `e355ece` (M3) → `b915f17` (M4) →
+`4b96c94` (M5) → `e6a1ca3` (M6) → M7/M8 (docs + bundled fixes, see
+doc/REPORT.md). All §10 hard-stop conditions held (none triggered); the
+full 1.5.2 → 1.6.1 A/B delta is in doc/REPORT.md §A/B. The baseline
+`baseline-1.5.2` (commit `8b8ded4`) remains the revert target (§13).
+
 **Owner decision (2026-10-16):** move the vendored libopus to **1.6.1**, taken from upstream
 `https://gitlab.xiph.org/xiph/opus` (tag `v1.6.1`). This resolves review finding **B1** in
 `doc/REVIEW.md` (spec v1.2 S1 stop condition not honoured; REPORT §1 claimed no newer stable

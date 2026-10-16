@@ -84,7 +84,7 @@ int main(void) {
         enc_hash = fnv1a_update(enc_hash, packets[frame], (size_t)len);
     }
 
-    /* OPUS_GET_LOOKAHEAD is an encoder CTL in libopus 1.5.2 (it returns the
+    /* OPUS_GET_LOOKAHEAD is an encoder CTL in libopus 1.6.1 (it returns the
      * encoder contribution plus the fixed decoder contribution), so query it
      * on the encoder before destroying it. */
     int lookahead = 0;

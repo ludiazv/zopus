@@ -1,4 +1,4 @@
-//! zopus: static libopus 1.5.2 (float, encode/decode) built with Zig 0.17.
+//! zopus: static libopus 1.6.1 (float, encode/decode) built with Zig 0.17.
 //!
 //! See doc/plan.md (spec v1.2) for the full requirements.
 //!
@@ -61,8 +61,10 @@ pub fn build(b: *std.Build) !void {
     // archive for CI (upstream's changelog is full of UBSan-found fixes; this
     // keeps an instrumented build reproducible without putting __ubsan_*
     // references into the shipped artifact). Nothing is installed, no tests
-    // run, no consumer links (1.5.2 has known UBSan findings, all fixed in
-    // 1.6.x - running the instrumented code is expected to report them).
+    // run, no consumer links (the upstream C code carries UBSan-instrumented
+    // sites - measured: 922 __ubsan_* references in the 1.6.1 instrumented
+    // archive - so an instrumented consumer is expected to report findings;
+    // that is the point of the CI-only mode).
     const ubsan = b.option(
         bool,
         "ubsan",
@@ -234,7 +236,7 @@ fn buildLibopus(b: *std.Build, opts: LibOptions) *std.Build.Step.Compile {
     const cfg = b.addConfigHeader(.{ .style = .blank, .include_path = "config.h" }, configValues(level, opts.version));
     c_mod.addConfigHeader(cfg);
 
-    // B3: include paths follow upstream 1.5.2 CMakeLists.txt: the public
+    // B3: include paths follow upstream 1.6.1 CMakeLists.txt: the public
     // include directory, the tree root, dnn/, celt/, silk/, and silk/float/
     // (sources include e.g. "opus.h", "celt/celt.h", "silk/main.h",
     // "arch.h", "mathops.h", "celt/arm/armcpu.h").

@@ -112,7 +112,7 @@ fn decodeMode(io: std.Io, args: []const []const u8) !void {
     try printOut(io, "LOOKAHEAD={d}\n", .{lookahead});
 }
 
-/// OPUS_GET_LOOKAHEAD is an encoder CTL in libopus 1.5.2; query it on a
+/// OPUS_GET_LOOKAHEAD is an encoder CTL in libopus 1.6.1; query it on a
 /// throwaway encoder with the canonical configuration.
 fn queryLookahead() !c_int {
     var enc = try opus.Encoder.init(signal.SAMPLE_RATE, signal.CHANNELS, .audio);

@@ -115,7 +115,7 @@ pub const Encoder = struct {
     }
 
     /// Returns the total samples of delay added by the codec
-    /// (OPUS_GET_LOOKAHEAD_REQUEST). Per the libopus 1.5.2 header this CTL
+    /// (OPUS_GET_LOOKAHEAD_REQUEST). Per the libopus 1.6.1 header this CTL
     /// is valid on the encoder, not the decoder: it returns the encoder's
     /// contribution plus the fixed decoder contribution (Fs/400 plus
     /// delay_compensation). The decoded output begins this many samples
@@ -196,7 +196,7 @@ pub const Decoder = struct {
 
 /// Returns true if the DRED extension is compiled OUT of this build.
 ///
-/// libopus 1.5.2 always defines the public `opus_dred_*` API, but the
+/// libopus 1.6.1 always defines the public `opus_dred_*` API, but the
 /// bodies are no-op stubs unless the upstream `ENABLE_DRED` definition is
 /// set. With DRED disabled, `opus_dred_alloc` returns NULL and
 /// `opus_dred_get_size()` returns 0.

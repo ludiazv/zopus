@@ -31,7 +31,7 @@ const required_symbols = [_][]const u8{
 };
 
 /// Same forbidden set as the cross-check T1 (see tests/cross_runner.zig
-/// for the full rationale on what libopus 1.5.2 allows to remain).
+/// for the full rationale on what libopus 1.6.1 allows to remain).
 const forbidden_substrings = [_][]const u8{
     "opus_multistream_encoder",
     "opus_multistream_decoder",
