@@ -1,4 +1,4 @@
-//! zopus wrapper around the vendored libopus 1.5.2 (encode/decode only).
+//! zopus wrapper around the vendored libopus 1.6.1 (encode/decode only).
 //!
 //! The raw C API is exposed through the generated `opus_c` module
 //! (translate-c output; no compiler-time C import anywhere). This wrapper validates
@@ -8,6 +8,11 @@
 //! Bitrate is set with the `OPUS_SET_BITRATE_REQUEST` constant and
 //! `opus_encoder_ctl`, not the `OPUS_SET_BITRATE(x)` function-like macro
 //! (the translated macro is semantically incomplete; see probe/RESULTS.md).
+//!
+//! W1 (owner decision, 2026-10-16): the 1.6.1 archive exports the 24-bit
+//! API (opus_encode24, opus_decode24, opus_decoder_dred_decode24) but this
+//! wrapper deliberately does not expose it. Consumers that need 24-bit PCM
+//! can call those symbols through the generated opus_c module or the C API.
 
 const std = @import("std");
 const c = @import("opus_c");
@@ -16,12 +21,18 @@ pub const Application = enum {
     voip,
     audio,
     restricted_lowdelay,
+    /// 1.6.1 (W2, owner decision): OPUS_APPLICATION_RESTRICTED_SILK (2052).
+    restricted_silk,
+    /// 1.6.1 (W2, owner decision): OPUS_APPLICATION_RESTRICTED_CELT (2053).
+    restricted_celt,
 
     pub fn cValue(app: Application) c_int {
         return switch (app) {
             .voip => c.OPUS_APPLICATION_VOIP,
             .audio => c.OPUS_APPLICATION_AUDIO,
             .restricted_lowdelay => c.OPUS_APPLICATION_RESTRICTED_LOWDELAY,
+            .restricted_silk => c.OPUS_APPLICATION_RESTRICTED_SILK,
+            .restricted_celt => c.OPUS_APPLICATION_RESTRICTED_CELT,
         };
     }
 };
@@ -36,7 +47,12 @@ pub const Error = error{
     AllocFail,
 };
 
-/// Sample rates accepted by the Opus codec.
+/// Sample rates accepted by the Opus codec. 96 kHz is deliberately not
+/// in this list: the 1.6.1 tree accepts it only when ENABLE_QEXT is
+/// defined (src/opus_encoder.c, src/opus_decoder.c), and this build
+/// leaves ENABLE_QEXT undefined (M3.1). A future QEXT enablement must
+/// change this list explicitly - T10 asserts 96000 -> BadArg while QEXT
+/// is off, so the break would be loud.
 pub const SampleRates = [_]u32{ 8000, 12000, 16000, 24000, 48000 };
 
 /// Per-channel frame sizes (in samples at the 48 kHz internal rate) that
