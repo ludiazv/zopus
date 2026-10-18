@@ -1,12 +1,12 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!--
-  zopus logo — "the iguana on the staff", faceted cut, v3.
+  zopus logo — "the iguana on the staff", faceted cut, v4.
 
   A low-poly iguana in green with orange accents (crest, dewlap, tail tip,
   iris) perched on a five-line music staff. It strikes a "lightning note":
-  a single bolt whose stem is the lightning itself, landing in a diamond
-  notehead just above the top staff line - the note and the bolt are one
-  glyph. The bolt's zigzag doubles as Zig's zigzag. Wordmark splits the
+  a proper eighth note (oval head, thin stem) whose flag is a two-point
+  lightning zigzag - note first, lightning as the spark. The zigzag doubles
+  as Zig's zigzag. Wordmark splits the
   name: orange z (zig), off-white opus. Nothing borrowed from Opus
   codec branding.
 -->
@@ -85,18 +85,17 @@
   <!-- pupil -->
   <path d="M 155.6 90 L 157 91.2 L 155.6 92.4 L 154.2 91.2 Z" fill="#1c2128"/>
 
-  <!-- the lightning note: one glyph, bolt stem + diamond notehead -->
-  <path d="M 200 34
-           L 218 34
-           L 206 52
-           L 216 52
-           L 195 80
-           L 188 86
-           L 181 80
-           L 188 74
-           L 200 60
-           L 190 60
-           Z" fill="#F7A41D"/>
+  <!-- the lightning note: oval head + thin stem + two-point lightning flag -->
+  <g fill="#F7A41D" stroke="#F7A41D">
+    <ellipse cx="189" cy="70" rx="9" ry="6" transform="rotate(-20 189 70)"/>
+    <line x1="197.5" y1="68" x2="197.5" y2="40" stroke-width="2.5"/>
+    <path d="M 197.5 40
+             L 215 45
+             L 206 50
+             L 217 60
+             L 199.5 50
+             Z" stroke="none"/>
+  </g>
 
   <!-- wordmark: z(ig) in orange, opus in off-white -->
   <text x="120" y="196" text-anchor="middle"
