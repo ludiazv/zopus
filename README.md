@@ -1,3 +1,5 @@
+<p align="center"><img src="logo.svg" alt="zopus — the iguana on the staff" width="180"></p>
+
 # zopus
 
 Static `libopus` 1.6.1 built with the Zig 0.17 build system, wrapped for
