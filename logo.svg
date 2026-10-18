@@ -1,11 +1,12 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!--
-  zopus logo — "the iguana on the staff".
+  zopus logo — "the iguana on the staff", faceted cut.
 
-  A flat, geometric Zig iguana perched on a five-line music staff, singing a
-  single Zig-orange eighth note. The green iguana is the Zig mascot (zig);
-  the staff and note are the music (opus); the orange "z" and the note tie
-  the two halves together. Nothing is borrowed from Opus codec branding.
+  A low-poly green iguana (straight edges only, no curves) perched on a
+  five-line music staff. Instead of a sung note it strikes a Zig-orange
+  lightning bolt: the bolt's zigzag is Zig's own zigzag, and the spark is
+  the audio leaving the codec. Wordmark splits the name - orange z (zig),
+  off-white opus. Nothing is borrowed from Opus codec branding.
 -->
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 240" width="240" height="240">
   <!-- badge -->
@@ -20,47 +21,70 @@
     <line x1="34" y1="136" x2="206" y2="136"/>
   </g>
 
-  <!-- iguana (flat silhouette, one green) -->
+  <!-- iguana: faceted silhouette, straight edges only -->
   <g fill="#66b26a">
-    <!-- tail: tapering crescent, tip dips below the left end of the staff -->
-    <path d="M 72 98
-             C 48 102, 34 122, 30 142
-             C 29 147, 34 148, 36 144
-             C 44 128, 56 118, 74 118
+    <!-- tail: tapering polygon, tip below the left end of the staff -->
+    <path d="M 72 100
+             L 52 106
+             L 38 124
+             L 32 146
+             L 40 132
+             L 54 118
+             L 74 116
              Z"/>
-    <!-- body -->
-    <ellipse cx="104" cy="106" rx="36" ry="15"/>
-    <!-- head + snout -->
-    <ellipse cx="150" cy="94" rx="15" ry="11"/>
-    <ellipse cx="162" cy="97" rx="8" ry="5.5"/>
+    <!-- body: elongated octagon -->
+    <path d="M 72 100
+             L 98 91
+             L 126 91
+             L 142 100
+             L 142 112
+             L 120 120
+             L 92 120
+             L 72 112
+             Z"/>
+    <!-- head: pointed snout -->
+    <path d="M 138 96
+             L 148 85
+             L 162 89
+             L 172 96
+             L 160 102
+             L 146 104
+             L 138 102
+             Z"/>
     <!-- throat flap (dewlap) -->
-    <path d="M 146 104 L 152 112 L 156 104 Z"/>
-    <!-- dorsal crest -->
-    <path d="M 73 97 L 78 88 L 84 96 Z"/>
-    <path d="M 87 93 L 92 84 L 98 92 Z"/>
-    <path d="M 101 92 L 106 83 L 112 92 Z"/>
-    <path d="M 115 94 L 120 85 L 126 93 Z"/>
-    <path d="M 128 98 L 132 90 L 137 97 Z"/>
+    <path d="M 144 104 L 150 112 L 154 103 Z"/>
+    <!-- dorsal crest: body spikes + one head spike -->
+    <path d="M 80 97.5 L 84 86 L 90 94 Z"/>
+    <path d="M 100 91 L 105 83 L 110 91 Z"/>
+    <path d="M 115 91 L 120 84 L 125 91 Z"/>
+    <path d="M 150 86 L 155 77 L 158 88 Z"/>
     <!-- near legs + feet, planted on the bottom staff line -->
-    <rect x="78"  y="112" width="8" height="25" rx="3"/>
-    <rect x="124" y="112" width="8" height="25" rx="3"/>
-    <rect x="74"  y="133" width="15" height="5" rx="2.5"/>
-    <rect x="121" y="133" width="15" height="5" rx="2.5"/>
+    <path d="M 80 116 L 88 116 L 86 136 L 78 136 Z"/>
+    <path d="M 124 116 L 132 116 L 130 136 L 122 136 Z"/>
+    <rect x="74"  y="133" width="14" height="5"/>
+    <rect x="120" y="133" width="14" height="5"/>
   </g>
 
-  <!-- eye -->
-  <circle cx="155" cy="91" r="2.8" fill="#f4f7f5"/>
-  <circle cx="155.8" cy="91.3" r="1.4" fill="#1c2128"/>
-
-  <!-- the note being sung: Zig-orange eighth note, right of the snout -->
-  <g fill="#F7A41D" stroke="#F7A41D">
-    <ellipse cx="192" cy="70" rx="7" ry="5" transform="rotate(-18 192 70)"/>
-    <line x1="198.5" y1="69" x2="198.5" y2="40" stroke-width="3"/>
-    <path d="M 198.5 40
-             C 206 44, 210 50, 208 58
-             C 209 51, 205 47, 199.5 45
-             Z" stroke="none"/>
+  <!-- facet seams (low-poly shading) -->
+  <g stroke="#4e9153" stroke-width="1.5" opacity="0.7" fill="none">
+    <path d="M 52 106 L 36 130"/>
+    <path d="M 98 91 L 92 120"/>
+    <path d="M 162 89 L 146 104"/>
   </g>
+
+  <!-- eye: diamond -->
+  <path d="M 155 88.5 L 157.5 91 L 155 93.5 L 152.5 91 Z" fill="#f4f7f5"/>
+  <path d="M 155.6 90 L 157 91.2 L 155.6 92.4 L 154.2 91.2 Z" fill="#1c2128"/>
+
+  <!-- the struck bolt: Zig-orange zigzag, right of the snout -->
+  <path d="M 196 34
+           L 214 34
+           L 202 52
+           L 212 52
+           L 186 84
+           L 196 60
+           L 186 60
+           Z" fill="#F7A41D"/>
 
   <!-- wordmark: z(ig) in orange, opus in off-white -->
   <text x="120" y="196" text-anchor="middle"
