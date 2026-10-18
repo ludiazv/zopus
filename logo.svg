@@ -1,12 +1,14 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!--
-  zopus logo — "the iguana on the staff", faceted cut.
+  zopus logo — "the iguana on the staff", faceted cut, v3.
 
-  A low-poly green iguana (straight edges only, no curves) perched on a
-  five-line music staff. Instead of a sung note it strikes a Zig-orange
-  lightning bolt: the bolt's zigzag is Zig's own zigzag, and the spark is
-  the audio leaving the codec. Wordmark splits the name - orange z (zig),
-  off-white opus. Nothing is borrowed from Opus codec branding.
+  A low-poly iguana in green with orange accents (crest, dewlap, tail tip,
+  iris) perched on a five-line music staff. It strikes a "lightning note":
+  a single bolt whose stem is the lightning itself, landing in a diamond
+  notehead just above the top staff line - the note and the bolt are one
+  glyph. The bolt's zigzag doubles as Zig's zigzag. Wordmark splits the
+  name: orange z (zig), off-white opus. Nothing borrowed from Opus
+  codec branding.
 -->
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 240" width="240" height="240">
   <!-- badge -->
@@ -21,7 +23,7 @@
     <line x1="34" y1="136" x2="206" y2="136"/>
   </g>
 
-  <!-- iguana: faceted silhouette, straight edges only -->
+  <!-- iguana: faceted green body -->
   <g fill="#66b26a">
     <!-- tail: tapering polygon, tip below the left end of the staff -->
     <path d="M 72 100
@@ -51,13 +53,6 @@
              L 146 104
              L 138 102
              Z"/>
-    <!-- throat flap (dewlap) -->
-    <path d="M 144 104 L 150 112 L 154 103 Z"/>
-    <!-- dorsal crest: body spikes + one head spike -->
-    <path d="M 80 97.5 L 84 86 L 90 94 Z"/>
-    <path d="M 100 91 L 105 83 L 110 91 Z"/>
-    <path d="M 115 91 L 120 84 L 125 91 Z"/>
-    <path d="M 150 86 L 155 77 L 158 88 Z"/>
     <!-- near legs + feet, planted on the bottom staff line -->
     <path d="M 80 116 L 88 116 L 86 136 L 78 136 Z"/>
     <path d="M 124 116 L 132 116 L 130 136 L 122 136 Z"/>
@@ -65,25 +60,42 @@
     <rect x="120" y="133" width="14" height="5"/>
   </g>
 
+  <!-- orange accents: crest, dewlap, tail tip, iris -->
+  <g fill="#F7A41D">
+    <!-- dorsal crest: body spikes + head spike -->
+    <path d="M 80 97.5 L 84 86 L 90 94 Z"/>
+    <path d="M 100 91 L 105 83 L 110 91 Z"/>
+    <path d="M 115 91 L 120 84 L 125 91 Z"/>
+    <path d="M 150 86 L 155 77 L 158 88 Z"/>
+    <!-- throat flap (dewlap) -->
+    <path d="M 144 104 L 150 112 L 154 103 Z"/>
+    <!-- tail tip facet -->
+    <path d="M 44 118 L 38 124 L 32 146 L 40 132 Z"/>
+    <!-- eye iris -->
+    <path d="M 155 88.5 L 157.5 91 L 155 93.5 L 152.5 91 Z"/>
+  </g>
+
   <!-- facet seams (low-poly shading) -->
   <g stroke="#4e9153" stroke-width="1.5" opacity="0.7" fill="none">
-    <path d="M 52 106 L 36 130"/>
+    <path d="M 52 106 L 44 118"/>
     <path d="M 98 91 L 92 120"/>
     <path d="M 162 89 L 146 104"/>
   </g>
 
-  <!-- eye: diamond -->
-  <path d="M 155 88.5 L 157.5 91 L 155 93.5 L 152.5 91 Z" fill="#f4f7f5"/>
+  <!-- pupil -->
   <path d="M 155.6 90 L 157 91.2 L 155.6 92.4 L 154.2 91.2 Z" fill="#1c2128"/>
 
-  <!-- the struck bolt: Zig-orange zigzag, right of the snout -->
-  <path d="M 196 34
-           L 214 34
-           L 202 52
-           L 212 52
-           L 186 84
-           L 196 60
-           L 186 60
+  <!-- the lightning note: one glyph, bolt stem + diamond notehead -->
+  <path d="M 200 34
+           L 218 34
+           L 206 52
+           L 216 52
+           L 195 80
+           L 188 86
+           L 181 80
+           L 188 74
+           L 200 60
+           L 190 60
            Z" fill="#F7A41D"/>
 
   <!-- wordmark: z(ig) in orange, opus in off-white -->
