@@ -53,6 +53,10 @@ That's the whole link story: the module carries the static library with
 it, so anything that imports `zopus` links `libopus` automatically
 (libc included, where needed). No manual `linkLibrary` calls.
 
+`zopus` is the only supported entry point. The `opus` wrapper module
+and the generated `opus_c` binding are private: the root build does not
+re-export them, and importing either from a consumer fails by design.
+
 Encode and decode:
 
 ```zig
@@ -112,20 +116,25 @@ needing a sanitizer runtime.
 
 `examples/wavopus/` is a small standalone CLI that shows the whole
 picture end to end: read a 16-bit PCM WAV, resample to 48 kHz when
-needed, encode into a file of length-prefixed Opus packets, decode back,
-write a WAV.
+needed, encode into a `.zop` file, decode back, write a WAV.
 
 ```sh
 cd examples/wavopus
 zig build            # builds the wavopus CLI (and runs its tests with `zig build test`)
-zig-out/bin/wavopus encode in.wav out.opus -b 32
-zig-out/bin/wavopus decode out.opus back.wav -r 48000 -c 1
+zig-out/bin/wavopus encode in.wav out.zop -b 32
+zig-out/bin/wavopus decode out.zop back.wav
 ```
 
 It consumes zopus as a path dependency, so it doubles as a live
-reference for the wiring above. Its Opus file format is deliberately
-trivial — `[u32 little-endian length][packet bytes]`, repeated — so you
-can see exactly where the codec's raw packets go.
+reference for the wiring above, and the root build keeps it honest
+(`zig build examples` builds and tests it from the top level). Its
+`.zop` format is deliberately trivial — a 16-byte header (magic,
+pre-skip, rate, channels, frame length) followed by `[u32 little-endian
+length][packet bytes]`, repeated — so you can see exactly where the
+codec's raw packets go, including the pre-skip that keeps a WAV→WAV
+round trip sample-aligned. It is not Ogg/Opus (hence the extension): a
+real product would write Ogg, which carries the same pre-skip in its
+header.
 
 ## Versions and hashes
 
