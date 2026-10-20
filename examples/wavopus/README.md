@@ -8,7 +8,7 @@ dependency** — the same wiring any Zig project would use (see the main
 
 ```sh
 zig build                 # builds zig-out/bin/wavopus
-zig build test            # runs the unit tests (13, on the leak-checked test allocator)
+zig build test            # runs the unit tests (17, on the leak-checked test allocator)
 
 zig-out/bin/wavopus encode <in.wav> <out.zop> [-b kbps]   # default -b 32
 zig-out/bin/wavopus decode <in.zop> <out.wav> [-r rate] [-c channels]
@@ -39,12 +39,14 @@ and channels the file was encoded for, and the flags override it.
 
 ## Tests
 
-13 unit tests on `std.testing.allocator` (leak-checked): the
+17 unit tests on `std.testing.allocator` (leak-checked): the
 resampler (identity, half-rate), an encode/decode round trip, the WAV
 parser (standard header, odd-sized chunk padding, zero channels, zero
-rate, >2 channels, extensible PCM accepted, extensible float
-rejected), and the container (header round trip, bad magic, 60 ms
-packets — legal Opus frame sizes beyond 20 ms must decode).
+rate, >2 channels, spec-conformant extensible PCM built byte-for-byte
+by hand, extensible float rejected on the GUID), and the container
+(header round trip, reserved byte, bad magic, 60 ms packets — legal
+Opus frame sizes beyond 20 ms must decode, pre-skip overflow guard,
+pre-skip scaling to the decode rate).
 
 ## Notes
 
