@@ -3,4 +3,5 @@
 .zig-cache/
 zig-out/
 probe/.zig-cache/
-probe/zig-out/
+probe/zig-out/# Fetchable package cache for the example (the root zig-pkg/ stays tracked).
+examples/wavopus/zig-pkg/
