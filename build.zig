@@ -139,6 +139,19 @@ pub fn build(b: *std.Build) !void {
 
     // Tests for the current configuration (T1 unit, T2, T4, T6).
     const test_step = b.step("test", "Run the Zig tests for the current configuration (host targets only).");
+
+    // examples: build + test the bundled example from the root, so the
+    // README's reference usage cannot rot silently. Runs the example's
+    // own build in its own directory (relative to this build root).
+    {
+        const ex_build = b.addSystemCommand(&.{ "zig", "build" });
+        ex_build.cwd = .{ .src_path = .{ .owner = b, .sub_path = "examples/wavopus" } };
+        const ex_test = b.addSystemCommand(&.{ "zig", "build", "test" });
+        ex_test.cwd = .{ .src_path = .{ .owner = b, .sub_path = "examples/wavopus" } };
+        const examples_step = b.step("examples", "build and test examples/wavopus");
+        examples_step.dependOn(&ex_build.step);
+        examples_step.dependOn(&ex_test.step);
+    }
     if (is_host) {
         const sources_mod = b.createModule(.{
             .root_source_file = b.path("build/sources.zig"),

@@ -7,14 +7,10 @@
         // zopus: the library under demo. Path dependency on the repo root,
         // which is how a real consumer would depend on a published zopus
         // package (swap .path for a url + hash once it is published).
+        // zopus's own dependencies (translate_c, transitively aro) come
+        // from the zopus manifest - do not re-pin them here.
         .zopus = .{
             .path = "../../",
-        },
-        // translate_c: zopus's build needs it to generate the C bindings;
-        // pinned to the exact same commit + hash as the root build.zig.zon.
-        .translate_c = .{
-            .url = "git+https://codeberg.org/ziglang/translate-c#c11030012dc325d446474d17b78c242fd1d622ec",
-            .hash = "translate_c-2.0.2-Q_BUWvBNBwBgPKQJPblip6M7AHNK_IPNPmyv4rSIQMQc",
         },
     },
     .paths = .{

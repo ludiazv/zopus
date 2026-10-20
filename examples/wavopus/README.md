@@ -8,7 +8,7 @@ dependency** — the same wiring any Zig project would use (see the main
 
 ```sh
 zig build                 # builds zig-out/bin/wavopus
-zig build test            # runs the unit tests (WAV read/write, resampler)
+zig build test            # runs the unit tests
 
 zig-out/bin/wavopus encode <in.wav> <out.opus> [-b kbps]   # default -b 32
 zig-out/bin/wavopus decode <in.opus> <out.wav> [-r rate] [-c channels]

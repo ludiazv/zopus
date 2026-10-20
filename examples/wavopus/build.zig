@@ -37,6 +37,7 @@ pub fn build(b: *std.Build) void {
         }),
     });
     tests.root_module.addImport("zopus", zopus_mod);
+    const run_tests = b.addRunArtifact(tests);
     const test_step = b.step("test", "run wavopus unit tests");
-    test_step.dependOn(&tests.step);
+    test_step.dependOn(&run_tests.step);
 }
