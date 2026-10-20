@@ -326,3 +326,135 @@ nm --undefined-only $(find .zig-cache -name 'libopus_v3.a'|head -1) | grep -E 'a
 # cosmetic "failed command" artifact (Zig 0.17), reproducible with one passing test
 #   test "ok" { std.debug.print("x\n", .{}); }   ->  "+- run test w" + "failed command: …", exit 0
 ```
+
+---
+
+# Round 2 — the `examples/wavopus` fix stack (`1d0c7e9..3d478a2`)
+
+Reviewed from fresh clones of `HEAD = 3d478a2 examples: docs - entry point note, .zop
+naming, corrected test descriptions` (`/tmp/zv4`, `/tmp/zv5`, `/tmp/zv6`), cold global
+caches, every build under `unshare -rn` (no network). Zig 0.17.0.
+
+Commit stack under review: `1d0c7e9` (package/module consumability), `e46604f` (wavopus
+CLI), `c20bf9b` (run the tests, `.gitignore`, drop the duplicate pin, root `examples`
+step), `ba4b0ee` (WAV parser hardening), `31f5486` (`.zop` v2: pre-skip header, aligned
+decode, 120 ms buffer), `3d478a2` (docs).
+
+## G. Green — reviewer-reported fixes I reproduced
+
+| Claim | Reproduced evidence |
+| --- | --- |
+| `zig build test` runs the example tests | `1/13 … 13/13 … All 13 tests passed.` from the example's own test binary; names match the README list |
+| example failures now break the root build | sabotaged `container: header round trip` (`312`→`999`): `zig build examples` → `examples transitive failure`, `1/3 steps succeeded`, exit `1` |
+| crafted WAVs no longer panic | `channels=0`/`channels=6` → `wavopus: mono or stereo only` (exit 1); `rate=0` → `error: BadWave`; float tag → `only 16-bit PCM WAV…`; 24-bit → same. No `SIGABRT`, no `division by zero` |
+| hostile `.zop` | `ch=0`, `ch=200` → `channels must be 1 or 2`; `rate=0`, `rate=96000` → the `-r` message; `trunc_hdr`/`badlen` → exit 1; no panics |
+| argument handling | third positional rejected: `encode takes exactly two paths (found 3)`; unknown command → usage, exit 2; `-b` out of range → usage, exit 2; empty `data` chunk → `input WAV has no samples`, exit 2 |
+| 120 ms decode buffer | `frame = rate/1000*120*channels`; their `60 ms packets decode` test passes; a 0-length packet is accepted as DTX/PLC (adds 120 ms) |
+| pre-skip value is the right total delay at 48 kHz | untrimmed decode of a click: peak index **312** at 32 kbps (TOC config 15, hybrid) *and* 510 kbps (TOC config 31, CELT-only, also with CTL 4028 forced) = `OPUS_GET_LOOKAHEAD`; after the drop the click lands at index 0 for 32/128/510 kbps mono **and** stereo. RFC 7845's `lookahead+120` (=432) is **not** what libopus costs for 20 ms frames — measured, so storing only `getLookahead()` is correct here |
+| `.gitignore` glued line fixed | `probe/zig-out/` on its own line; `examples/wavopus/zig-pkg/` ignored; root `zig-pkg/` still tracked (114 files) |
+| duplicate `translate_c` pin removed | example `.zon` has only `.zopus = .{ .path = "../../" }`; cold **offline** example build succeeds and still materialises `translate_c-2.0.2-Q_BUWvBNBwBgPKQJPblip6M7AHNK_IPNPmyv4rSIQMQc` + `aro-0.0.0-…` |
+| migration still green | cold offline `zig build` → `external consumer ok enc=3 dec=960 version=libopus 1.6.1`; `cross-check` → `enc=3a30938d9da32aec dec=532ffee0a473b88f` (baseline/v2), `ab3865ee919a0af7`/`bc45ce9033974921` (v3/v4), `d482a27c562e76c3`/`ca1cb99eab7b4ede` (reference); T7 `1/1/1/1/0` (threshold 8); T8 `20.60/20.60/20.61/20.61/20.60 dB`; T3-ext + T1 OK; `zig build test` exit 0 |
+| aarch64 evidence | `zig build -Dtarget=aarch64-linux-gnu aarch64-check` cold offline → machine type AArch64, 6 NEON objects, required symbols, forbidden set, static linkage all OK. (The step exists only for aarch64 targets — bare `zig build aarch64-check` says `no such step`; not a regression, but the docstring should show the `-Dtarget`.) |
+| repo state | clean tree, `git describe` = `0.17-1.6.1-10-g3d478a2`, 20 commits above `baseline-1.5.2`, tags `baseline-1.5.2`/`1.6.1` intact |
+
+## H. Must fix
+
+### H1 — `WAVE_FORMAT_EXTENSIBLE` detection is two bytes off; real extensible files are still rejected
+
+`examples/wavopus/src/main.zig:336-338`:
+
+```zig
+if (audio_fmt != 1 and !(
+    audio_fmt == 0xFFFE and body.len >= 38 and
+    body[22] == 1 and body[23] == 0
+)) return error.NotPcm;
+```
+
+`WAVEFORMATEXTENSIBLE` is `WAVEFORMATEX` (**18 bytes — 16 plus `cbSize`**) +
+`Samples.wValidBitsPerSample` (2, offset 18) + `dwChannelMask` (4, offset 20) +
+`SubFormat` GUID (16, **offset 24**) ⇒ a 40-byte `fmt` body with `cbSize = 22`
+("the `cbSize` member must be at least 22"; Microsoft, `mmreg.h` /
+`WAVEFORMATEXTENSIBLE`; DirectXTK wiki: "*`WAVE_FORMAT_EXTENSIBLE` with a `cbSize` of 22
+for a total of 40 bytes*"). Offset 22 is the top half of `dwChannelMask`, so `body[22]==1`
+tests the **channel mask**, not the sub-format.
+
+Reproduced against a spec-conformant file (`0xFFFE`, `cbSize=22`, valid bits 16, mask
+`0x3`, GUID `00000001-0000-0010-8000-00aa00389b71`, 16-bit stereo 48 kHz):
+
+```
+wavopus encode ext_pcm_stereo.wav e.zop
+error: NotPcm
+examples/wavopus/src/main.zig:338:20 in parse
+wavopus: only 16-bit PCM WAV is supported (no float/8-bit/IMA)   # also misleading
+exit=1
+```
+
+Same for `mask=0x4` mono. The two unit tests do not catch this because the fixture
+`buildWav` repeats the mistake (`fmt` size `38`, GUID written at 22), and because a real
+file with mask 3 has `body[22] == 0x00`, the *"non-PCM sub-format rejected"* test also
+passes for the wrong reason. The README claim "*including `WAVE_FORMAT_EXTENSIBLE` with a
+PCM sub-format*" is therefore currently false for files produced by real encoders
+(surround/24-bit/float writers emit exactly this layout).
+
+Fix: `body.len >= 40`, read `cbSize` at 16 if you want to be strict, and test
+`body[24] == 1 and body[25] == 0`; fix the fixture to emit `cbSize=22`/40 bytes; make the
+non-PCM case use a **non-zero channel mask** so the rejection is exercised for the right
+reason. (If you want to keep accepting the 38-byte `cbSize`-less variant, say so
+explicitly — it is a non-standard layout, not the spec one.) Note the file's own comments
+already disagree: `:318` says "40-byte body", `:335` says "38-byte body".
+
+### H2 — pre-skip is not scaled to the decode rate, so `-r` misaligns (or eats) the head
+
+`examples/wavopus/src/main.zig:290`:
+
+```zig
+const start: usize = @min(@as(usize, preskip) * channels, pcm.items.len);
+```
+
+The header records the pre-skip at the **encode** rate (always 48 kHz), but the drop is
+counted in **output-rate** samples. Measured, click at input sample 9600 (200 ms),
+`.zop` pre-skip 312:
+
+| `decode -r` | out samples | expected click idx | measured peak idx | delta |
+| --- | --- | --- | --- | --- |
+| 48000 | 47688 (993.5 ms) | 9600 | 9600 | **0** ✓ |
+| 24000 | 23688 (987.0 ms) | 4800 | 4644 | −156 samples (−6.5 ms) |
+| 8000  | 7688 (961.0 ms)  | 1600 | 1340 | −260 samples (−32.5 ms) |
+
+Worse for content at the very start: the 1 s impulse-at-`t=0` file decoded at 8 kHz loses
+the transient entirely (peak amplitude 25 out of an input 12000; reported duration 961.0 ms
+instead of ≈994.8 ms). The README/root README's "sample-aligned" wording is only true at
+the recorded rate.
+
+Fix: `drop = hdr.preskip * out_rate / 48000` (and say in the container comment that the
+pre-skip field is expressed at the encode rate), or carry an explicit `preskip_rate` u32
+and bump the magic to `ZOPUS2`.
+
+## I. Nits
+
+1. Stale name in one error string after the rename: `wavopus: encode needs <in.wav> <out.opus>`.
+2. Container errors print a raw Zig trace in Debug (3 frames) where WAV errors get a
+   friendly line: `readHeader` `:249`, `decodeData` `:284`. Catch `error.BadOpusFile` in
+   `decode` the way `readWav` maps parse errors.
+3. No sanity bound on a hostile `preskip`: `preskip = 0xFFFFFFFF` → exit `0`, an empty
+   WAV, and `pre-skip 4294967295 samples dropped`. Clamp with a warning, or reject.
+4. `frame_ms` is written (`:124`, `:244`) and parsed (`:254`) but never used — validate it
+   against the packet framing or drop it from the documented header.
+5. Root `examples` step spawns `"zig"` from `PATH` (`build.zig:147,149`); use
+   `b.graph.zig_exe`. Repro: `PATH=/usr/bin:/bin <abs-zig> build examples` → both child
+   steps fail to spawn, exit 1. It also rebuilds the whole library a second time and does
+   not inherit the parent's `-Doptimize`/`-Dsimd` — acceptable as a guard, worth a comment.
+6. Example `.zon` `.paths` omits `README.md` (only matters if the package is published).
+7. `writeWav`'s `@intCast(36 + data_bytes.len)` traps past 4 GiB output — one-line
+   `BadWave` guard would make the demo honest.
+8. `tests/aarch64_check.zig`'s docstring advertises `zig build aarch64-check` without the
+   required `-Dtarget=aarch64-linux-gnu`.
+
+## J. Suggested order
+
+1. H1: fix the sub-format offset + `body.len >= 40`; fix `buildWav` to write `cbSize=22` /
+   40-byte body; re-point the two extensible tests (non-PCM case with a non-zero mask);
+   add one test for the standard 40-byte layout; keep the README claim only after that.
+2. H2: scale the pre-skip by `out_rate / 48000`; add a test that encodes at 48 kHz, decodes
+   at 8/24 kHz, and asserts the peak/click index; document the field's unit.
+3. Nits 1–4 in one docs/UX commit; nit 5 (`b.graph.zig_exe`) in the root-build commit.
