@@ -120,6 +120,9 @@ pub fn build(b: *std.Build) !void {
         .optimize = optimize,
     });
     root_mod.addImport("opus", opus_mod);
+    // Consumers of the public module get the static libopus linked
+    // automatically (the module itself only references the symbols).
+    root_mod.linkLibrary(lib);
 
     // B5: library under lib/, public headers under include/opus/.
     b.installArtifact(lib);
@@ -512,11 +515,15 @@ fn checkSourceAccounting(b: *std.Build) ![]const u8 {
 
     // Walk the vendored tree and account for every .c and .s file.
     // (0.17: file system access goes through std.Io.)
+    //
+    // Relative to the package build root (b.root), not the current
+    // working directory: this function also runs when zopus is consumed
+    // as a path dependency from another project (examples/wavopus),
+    // where the configurer's CWD is the consumer's directory.
     var threaded = std.Io.Threaded.init(std.heap.page_allocator, .{});
     defer threaded.deinit();
     const io = threaded.io();
-    const cwd = std.Io.Dir.cwd();
-    const root = cwd.openDir(io, tree_root, .{ .iterate = true }) catch |err| switch (err) {
+    const root = std.Build.Cache.Path.openDir(b.root, io, tree_root, .{ .iterate = true }) catch |err| switch (err) {
         error.FileNotFound => return sourceError("vendored tree not found: third_party/opus", .{}),
         else => return err,
     };
@@ -548,8 +555,8 @@ fn checkSourceAccounting(b: *std.Build) ![]const u8 {
     }
 
     // Grouped/excluded entries must exist in the tree.
-    try assertAllExist(io, grouped, "build group");
-    try assertAllExist(io, excluded, "excluded list");
+    try assertAllExist(b, io, grouped, "build group");
+    try assertAllExist(b, io, excluded, "excluded list");
 
     // M1.4: derive PACKAGE_VERSION from the vendored tree's package_version
     // file (PACKAGE_VERSION="X.Y.Z"). A hardcoded constant would let a stale
@@ -588,14 +595,13 @@ fn isXyzVersion(s: []const u8) bool {
     return part == 2 and digits > 0;
 }
 
-fn assertAllExist(io: std.Io, map: anytype, what: []const u8) !void {
-    const cwd = std.Io.Dir.cwd();
+fn assertAllExist(b: *std.Build, io: std.Io, map: anytype, what: []const u8) !void {
     var it = map.iterator();
     while (it.next()) |entry| {
         const rel = entry.key_ptr.*;
         const path = std.fmt.allocPrint(std.heap.page_allocator, "{s}/{s}", .{ tree_root, rel }) catch @panic("OOM");
         defer std.heap.page_allocator.free(path);
-        _ = cwd.statFile(io, path, .{}) catch |err| switch (err) {
+        _ = std.Build.Cache.Path.statFile(b.root, io, path) catch |err| switch (err) {
             error.FileNotFound => return sourceError("{s} entry {s} does not exist in the tree", .{ what, rel }),
             else => return err,
         };
