@@ -83,7 +83,7 @@ fn encode(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8) !void {
             }
         }
     }
-    if (in_path == null or out_path == null) return badUsage(io, "encode needs <in.wav> <out.opus>", .{});
+    if (in_path == null or out_path == null) return badUsage(io, "encode needs <in.wav> <out.zop>", .{});
     if (n_positional > 2)
         return badUsage(io, "encode takes exactly two paths (found {d}); extras are rejected, not silently ignored", .{n_positional});
     if (bitrate_kbps < 1 or bitrate_kbps > 510)
@@ -121,7 +121,7 @@ fn encode(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8) !void {
         .preskip = preskip,
         .rate = ENC_RATE,
         .channels = wav.channels,
-        .frame_ms = @intCast(FRAME_MS),
+        .reserved = 0,
     });
 
     var file = try std.Io.Dir.cwd().createFile(io, out_path.?, .{});
@@ -190,7 +190,10 @@ fn decode(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8) !void {
 
     // The container records the rate/channels it was encoded for; the
     // flags, when given, override it.
-    const hdr = try readHeader(data);
+    const hdr = readHeader(data) catch {
+        try printErr(io, "wavopus: not a .zop file (bad magic, truncated header, or empty)\n", .{});
+        return error.BadOpusFile;
+    };
     if (!rate_given) out_rate = hdr.rate;
     if (!channels_given) channels = hdr.channels;
     if (std.mem.findScalar(u32, &opus.SampleRates, out_rate) == null)
@@ -199,15 +202,20 @@ fn decode(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8) !void {
         return badUsage(io, "channels must be 1 or 2", .{});
 
     // --- the actual zopus usage, decode side ---
-    const pcm = try decodeData(gpa, data, out_rate, channels, hdr.preskip);
+    const pcm = decodeData(gpa, data, out_rate, channels, hdr.preskip) catch |err| {
+        if (err == error.BadOpusFile)
+            try printErr(io, "wavopus: not a .zop file (truncated stream, corrupt header, or pre-skip eats the whole stream)\n", .{});
+        return err;
+    };
     defer gpa.free(pcm);
 
     try writeWav(io, out_path.?, out_rate, pcm, channels);
+    const dropped: u32 = scalePreskip(hdr.preskip, out_rate) * channels;
     const ms: f64 = (@as(f64, @floatFromInt(pcm.len)) / @as(f64, @floatFromInt(channels)) / @as(f64, @floatFromInt(out_rate))) * 1000;
     try printErr(
         io,
-        "wavopus: {d} Hz {s} PCM ({d:.1} ms, pre-skip {d} samples dropped) -> {s}\n",
-        .{ out_rate, chName(channels), ms, hdr.preskip * channels, out_path.? },
+        "wavopus: {d} Hz {s} PCM ({d:.1} ms, {d} pre-skip samples dropped) -> {s}\n",
+        .{ out_rate, chName(channels), ms, dropped, out_path.? },
     );
 }
 
@@ -219,7 +227,9 @@ fn decode(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8) !void {
 //            decoded stream (the codec's OPUS_GET_LOOKAHEAD delay)
 //   [10..14] u32 LE sample rate to decode at
 //   [14]     u8   channels
-//   [15]     u8   frame length in ms
+//   [15]     u8   reserved, written 0 (the frame length is implicit in
+//                  the packets; the field existed but nothing read it,
+//                  which is how unused fields rot)
 //
 // The pre-skip is what makes a WAV->WAV round trip aligned: the first
 // samples of the decoded stream are the codec filling its delay
@@ -233,7 +243,7 @@ const ContainerHeader = struct {
     preskip: u32,
     rate: u32,
     channels: u8,
-    frame_ms: u8,
+    reserved: u8, // must be 0
 };
 
 fn writeHeader(buf: []u8, h: ContainerHeader) void {
@@ -241,24 +251,37 @@ fn writeHeader(buf: []u8, h: ContainerHeader) void {
     writeU32le(buf[6..10], h.preskip);
     writeU32le(buf[10..14], h.rate);
     buf[14] = h.channels;
-    buf[15] = h.frame_ms;
+    buf[15] = 0;
 }
 
 fn readHeader(data: []const u8) error{BadOpusFile}!ContainerHeader {
     if (data.len < HEADER_LEN or !std.mem.eql(u8, data[0..6], MAGIC))
         return error.BadOpusFile;
+    if (data[15] != 0) return error.BadOpusFile; // reserved: 0
     return .{
         .preskip = readU32le(data[6..10]),
         .rate = readU32le(data[10..14]),
         .channels = data[14],
-        .frame_ms = data[15],
+        .reserved = 0,
     };
 }
 
+/// The pre-skip is recorded at 48 kHz (the rate the encoder always
+/// ran at); the codec's delay scales proportionally with the decode
+/// rate (measured with a t=0 click: 312 @48k, 156 @24k, 52 @8k).
+/// Dropping preskip un-scaled over-trims 2x at 24 kHz and 6x at
+/// 8 kHz - enough to delete the beginning of the stream.
+fn scalePreskip(preskip_48k: u32, rate: u32) u32 {
+    // The result is always <= preskip_48k (rate <= 48000), so the
+    // cast cannot truncate.
+    return @as(u32, @intCast(@divFloor(@as(u64, preskip_48k) * @as(u64, rate), 48_000)));
+}
+
 /// Decodes a whole container (header + packets) into interleaved PCM,
-/// dropping the pre-skip. The result is owned by gpa. The decode
-/// buffer is sized for 120 ms - the largest legal Opus packet - so
-/// streams using 60 ms frames (common in real .opus files) work too.
+/// dropping the pre-skip (scaled to the decode rate). The result is
+/// owned by gpa. The decode buffer is sized for 120 ms - the largest
+/// legal Opus packet - so streams using 60 ms frames (common in real
+/// .opus files) work too.
 fn decodeData(
     gpa: std.mem.Allocator,
     data: []const u8,
@@ -289,7 +312,9 @@ fn decodeData(
     }
     if (n_packets == 0) return error.BadOpusFile;
 
-    const start: usize = @min(@as(usize, preskip) * channels, pcm.items.len);
+    const start: usize = @min(scalePreskip(preskip, rate) * channels, pcm.items.len);
+    if (start >= pcm.items.len)
+        return error.BadOpusFile; // pre-skip eats the whole stream: corrupt header
     const out = try gpa.alloc(i16, pcm.items.len - start);
     @memcpy(out, pcm.items[start..]);
     return out; // owned by the caller (gpa)
@@ -330,11 +355,17 @@ const Wav = struct {
                 const ch16 = readU16le(body[2..4]); // it is a u16, read it as one
                 rate = readU32le(body[4..8]);
                 bits = readU16le(body[14..16]);
-                // WAVEFORMATEXTENSIBLE: 38-byte body, sub-format GUID at
-                // offset 22, first two bytes carry the real format (1 = PCM).
+                // WAVEFORMATEXTENSIBLE: 40-byte body
+                //   [0..16)  base WAVEFORMAT fields (shared with PCM)
+                //   [16..18) cbSize = 22
+                //   [18..20) wValidBitsPerSample
+                //   [20..24) dwChannelMask
+                //   [24..40) SubFormat GUID - first two bytes LE carry
+                //            the real format (1 = PCM, 3 = IEEE float).
                 if (audio_fmt != 1 and !(
-                    audio_fmt == 0xFFFE and body.len >= 38 and
-                    body[22] == 1 and body[23] == 0
+                    audio_fmt == 0xFFFE and body.len >= 40 and
+                    readU16le(body[16..18]) == 22 and
+                    body[24] == 1 and body[25] == 0
                 )) return error.NotPcm;
                 if (ch16 != 1 and ch16 != 2) return error.UnsupportedChannels;
                 if (rate == 0) return error.BadWave; // would divide by zero in the resampler
@@ -585,7 +616,7 @@ fn buildWav(
     pos += 4;
     @memcpy(buf[pos..][0..4], "fmt ");
     pos += 4;
-    const fmt_size: u32 = if (fmt_tag == 0xFFFE) 38 else 16;
+    const fmt_size: u32 = if (fmt_tag == 0xFFFE) 40 else 16;
     writeU32le(buf[pos..][0..4], fmt_size);
     pos += 4;
     writeU16le(buf[pos..][0..2], fmt_tag);
@@ -601,13 +632,20 @@ fn buildWav(
     writeU16le(buf[pos..][0..2], bits);
     pos += 2;
     if (fmt_tag == 0xFFFE) {
+        writeU16le(buf[pos..][0..2], 22); // cbSize
+        pos += 2;
         writeU16le(buf[pos..][0..2], bits); // valid bits
         pos += 2;
-        writeU32le(buf[pos..][0..4], 0); // channel mask
+        writeU32le(buf[pos..][0..4], 0x3); // channel mask (FL|FR)
         pos += 4;
+        // GUID 000000{K:02x}-0000-0010-8000-00aa00389b71 in memory:
+        // Data1 LE(4) Data2 LE(2) Data3 LE(2) Data4 raw(8).
         buf[pos] = ext_subformat_hi;
         buf[pos + 1] = 0;
-        @memset(buf[pos + 2 .. pos + 16], 0); // rest of the GUID
+        @memcpy(
+            buf[pos + 2 .. pos + 16],
+            &[_]u8{ 0, 0, 0x10, 0, 0x80, 0, 0, 0xAA, 0x00, 0x38, 0x9B, 0x71, 0, 0 },
+        );
         pos += 16;
     }
     @memcpy(buf[pos..][0..4], "data");
@@ -716,10 +754,60 @@ test "wav: WAVE_FORMAT_EXTENSIBLE with PCM sub-format is accepted" {
 }
 
 test "wav: WAVE_FORMAT_EXTENSIBLE with a non-PCM sub-format is rejected" {
+    // IEEE float sub-format GUID (00000003-...-00aa00389b71): rejected
+    // because of the GUID, not the channel mask.
     var buf: [100]u8 = undefined;
     const data = [_]u8{ 0, 0 };
     const wav_bytes = buildWav(&buf, 0xFFFE, 1, 48_000, 32, 3, &data); // 3 = IEEE float
     try std.testing.expectError(error.NotPcm, Wav.parse(wav_bytes, std.testing.allocator));
+}
+
+/// Tiny fixed-buffer writer for the hand-built fixtures.
+const FixtureWriter = struct {
+    buf: *[80]u8,
+    pos: usize,
+    fn put(self: *FixtureWriter, items: []const u8) void {
+        @memcpy(self.buf[self.pos..][0..items.len], items);
+        self.pos += items.len;
+    }
+};
+
+test "wav: a spec-conformant extensible file (cbSize 22, GUID at 24) parses" {
+    // Built byte-for-byte by hand (independent of buildWav) the way
+    // the spec says: 40-byte fmt body, cbSize 22, mask 0x3, PCM GUID.
+    var raw: [80]u8 = undefined;
+    var w = FixtureWriter{ .buf = &raw, .pos = 0 };
+    w.put("RIFF");
+    const riff_at = w.pos;
+    w.put(&[_]u8{ 0, 0, 0, 0 }); // riff size, fixed below
+    w.put("WAVE");
+    w.put("fmt ");
+    w.put(&[_]u8{ 40, 0, 0, 0 });
+    w.put(&[_]u8{ 0xFE, 0xFF }); // wFormatTag = WAVE_FORMAT_EXTENSIBLE
+    w.put(&[_]u8{ 1, 0 }); // mono
+    w.put(&[_]u8{ 0x80, 0xBB, 0, 0 }); // 48000
+    w.put(&[_]u8{ 0, 0x77, 0x7D, 0 }); // byterate 96000
+    w.put(&[_]u8{ 2, 0 }); // block align
+    w.put(&[_]u8{ 16, 0 }); // bits
+    w.put(&[_]u8{ 22, 0 }); // cbSize
+    w.put(&[_]u8{ 16, 0 }); // valid bits
+    w.put(&[_]u8{ 3, 0, 0, 0 }); // mask FL|FR
+    // SubFormat GUID 00000001-0000-0010-8000-00aa00389b71 (PCM)
+    w.put(&[_]u8{ 1, 0, 0, 0, 0, 0, 0x10, 0, 0x80, 0, 0, 0xAA, 0x00, 0x38, 0x9B, 0x71 });
+    w.put("data");
+    w.put(&[_]u8{ 2, 0, 0, 0 });
+    w.put(&[_]u8{ 0x40, 0 }); // 0x0040
+    raw[riff_at] = @intCast(w.pos - 8);
+    raw[riff_at + 1] = @as(u8, @intCast((w.pos - 8) >> 8));
+    raw[riff_at + 2] = @as(u8, @intCast((w.pos - 8) >> 16));
+    raw[riff_at + 3] = @as(u8, @intCast((w.pos - 8) >> 24));
+
+    const gpa = std.testing.allocator;
+    const wav = try Wav.parse(raw[0..w.pos], gpa);
+    defer gpa.free(wav.samples);
+    try std.testing.expectEqual(@as(u32, 48_000), wav.rate);
+    try std.testing.expectEqual(@as(u8, 1), wav.channels);
+    try std.testing.expectEqualSlices(i16, &[_]i16{ 0x0040 }, wav.samples);
 }
 
 // ---------------------------------------------------------------------
@@ -728,17 +816,56 @@ test "wav: WAVE_FORMAT_EXTENSIBLE with a non-PCM sub-format is rejected" {
 
 test "container: header round trip" {
     var hdr: [16]u8 = undefined;
-    writeHeader(&hdr, .{ .preskip = 312, .rate = 48_000, .channels = 2, .frame_ms = 20 });
+    writeHeader(&hdr, .{ .preskip = 312, .rate = 48_000, .channels = 2, .reserved = 0 });
     const h = try readHeader(&hdr);
     try std.testing.expectEqual(@as(u32, 312), h.preskip);
     try std.testing.expectEqual(@as(u32, 48_000), h.rate);
     try std.testing.expectEqual(@as(u8, 2), h.channels);
-    try std.testing.expectEqual(@as(u8, 20), h.frame_ms);
+    try std.testing.expectEqual(@as(u8, 0), h.reserved);
+}
+
+test "container: a non-zero reserved byte is rejected" {
+    var hdr: [16]u8 = undefined;
+    writeHeader(&hdr, .{ .preskip = 312, .rate = 48_000, .channels = 2, .reserved = 0 });
+    hdr[15] = 7;
+    try std.testing.expectError(error.BadOpusFile, readHeader(&hdr));
+}
+
+test "container: preskip=0xFFFFFFFF cannot produce an empty stream" {
+    // Corrupt header: the scaled pre-skip would consume everything.
+    const gpa = std.testing.allocator;
+    var hdr: [16]u8 = undefined;
+    writeHeader(&hdr, .{ .preskip = 0xFFFFFFFF, .rate = 48_000, .channels = 1, .reserved = 0 });
+    var enc = try opus.Encoder.init(48_000, 1, .audio);
+    defer enc.deinit();
+    var pcm = std.mem.zeroes([960]i16); // one 20 ms mono frame
+    for (&pcm, 0..) |*s, i| s.* = @intFromFloat(1000 * std.math.sin(@as(f64, @floatFromInt(i)) * std.math.pi * 4));
+    const pkt_buf = try gpa.alloc(u8, 1024);
+    defer gpa.free(pkt_buf);
+    const pkt = try enc.encode(&pcm, pkt_buf);
+    var buf: [64]u8 = undefined;
+    @memcpy(buf[0..16], &hdr);
+    writeU32le(buf[16..20], @intCast(pkt.len));
+    @memcpy(buf[20..][0..pkt.len], pkt);
+    try std.testing.expectError(
+        error.BadOpusFile,
+        decodeData(gpa, buf[0 .. 20 + pkt.len], 48_000, 1, 0xFFFFFFFF),
+    );
+}
+
+test "container: preskip scales to the decode rate" {
+    // 20 ms mono at 48 kHz: 960 samples. Pre-skip 312 @48k scales to
+    // 156 @24k and 52 @8k (312 * rate / 48000).
+    try std.testing.expectEqual(@as(u32, 156), scalePreskip(312, 24_000));
+    try std.testing.expectEqual(@as(u32, 52), scalePreskip(312, 8_000));
+    try std.testing.expectEqual(@as(u32, 312), scalePreskip(312, 48_000));
+    try std.testing.expectEqual(@as(u32, 78), scalePreskip(312, 12_000));
+    try std.testing.expectEqual(@as(u32, 104), scalePreskip(312, 16_000));
 }
 
 test "container: a short or badly-magic file is rejected" {
     var hdr: [16]u8 = undefined;
-    writeHeader(&hdr, .{ .preskip = 0, .rate = 48_000, .channels = 1, .frame_ms = 20 });
+    writeHeader(&hdr, .{ .preskip = 0, .rate = 48_000, .channels = 1, .reserved = 0 });
     hdr[0] = 'X';
     try std.testing.expectError(error.BadOpusFile, readHeader(&hdr));
     try std.testing.expectError(error.BadOpusFile, readHeader(hdr[0..8]));
@@ -762,7 +889,7 @@ test "container: 60 ms packets decode (buffer sized for the 120 ms max)" {
     const pkt_buf = try gpa.alloc(u8, 4096);
     defer gpa.free(pkt_buf);
     var buf: [16 + 2 * (4 + 4096)]u8 = undefined;
-    writeHeader(&buf, .{ .preskip = preskip, .rate = 48_000, .channels = 1, .frame_ms = 60 });
+    writeHeader(&buf, .{ .preskip = preskip, .rate = 48_000, .channels = 1, .reserved = 0 });
     var pos: usize = 16;
     // two consecutive 60 ms packets
     for (0..2) |_| {

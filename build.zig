@@ -143,11 +143,15 @@ pub fn build(b: *std.Build) !void {
     // examples: build + test the bundled example from the root, so the
     // README's reference usage cannot rot silently. Runs the example's
     // own build in its own directory (relative to this build root).
+    // Runs the example's own build in its own directory, with this
+    // build's own zig (b.graph.zig_exe) rather than a PATH lookup, so
+    // it works even with a stripped PATH.
     {
-        const ex_build = b.addSystemCommand(&.{ "zig", "build" });
-        ex_build.cwd = .{ .src_path = .{ .owner = b, .sub_path = "examples/wavopus" } };
-        const ex_test = b.addSystemCommand(&.{ "zig", "build", "test" });
-        ex_test.cwd = .{ .src_path = .{ .owner = b, .sub_path = "examples/wavopus" } };
+        const ex_dir: std.Build.LazyPath = .{ .src_path = .{ .owner = b, .sub_path = "examples/wavopus" } };
+        const ex_build = b.addSystemCommand(&.{ b.graph.zig_exe, "build" });
+        ex_build.cwd = ex_dir;
+        const ex_test = b.addSystemCommand(&.{ b.graph.zig_exe, "build", "test" });
+        ex_test.cwd = ex_dir;
         const examples_step = b.step("examples", "build and test examples/wavopus");
         examples_step.dependOn(&ex_build.step);
         examples_step.dependOn(&ex_test.step);
