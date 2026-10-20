@@ -129,11 +129,13 @@ It consumes zopus as a path dependency, so it doubles as a live
 reference for the wiring above, and the root build keeps it honest
 (`zig build examples` builds and tests it from the top level). Its
 `.zop` format is deliberately trivial — a 16-byte header (magic,
-pre-skip, rate, channels, frame length) followed by `[u32 little-endian
-length][packet bytes]`, repeated — so you can see exactly where the
-codec's raw packets go, including the pre-skip that keeps a WAV→WAV
-round trip sample-aligned. It is not Ogg/Opus (hence the extension): a
-real product would write Ogg, which carries the same pre-skip in its
+pre-skip, rate, channels, reserved byte) followed by `[u32
+little-endian length][packet bytes]`, repeated — so you can see
+exactly where the codec's raw packets go, including the pre-skip that
+keeps a WAV→WAV round trip sample-aligned (it is recorded in 48 kHz
+samples and scaled to the decode rate, so a 24 kHz or 8 kHz decode
+lines up too). It is not Ogg/Opus (hence the extension): a real
+product would write Ogg, which carries the same pre-skip in its
 header.
 
 ## Versions and hashes

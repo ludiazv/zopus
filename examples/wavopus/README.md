@@ -29,13 +29,16 @@ and channels the file was encoded for, and the flags override it.
   `getLookahead` / `encode` and `opus.Decoder.init` / `decode`, with
   real error handling.
 - **Carrying packets, aligned** — a deliberately trivial `.zop`
-  container: a 16-byte header (magic, pre-skip, rate, channels, frame
-  ms) plus `[u32 little-endian length][packet bytes]`. The header's
-  pre-skip is the encoder's `OPUS_GET_LOOKAHEAD` delay, and decode
-  drops that many samples from the head — without it the round trip
-  starts one codec-delay late and ends one delay short, which is
-  audible and wrong. Not Ogg/Opus (hence the extension); a real
-  product would write Ogg, which carries the same pre-skip.
+  container: a 16-byte header (magic, pre-skip, rate, channels,
+  reserved byte) plus `[u32 little-endian length][packet bytes]`.
+  The header's pre-skip is the encoder's `OPUS_GET_LOOKAHEAD` delay,
+  recorded in 48 kHz samples; decode scales it to the output rate
+  (312 @48k → 156 @24k → 52 @8k) and drops that many samples from
+  the head — without it the round trip starts one codec-delay late
+  and ends one delay short, and without the scaling an 8 kHz decode
+  drops 6x too much (a t=0 click vanishes). Not Ogg/Opus (hence the
+  extension); a real product would write Ogg, which carries the same
+  pre-skip.
 
 ## Tests
 
