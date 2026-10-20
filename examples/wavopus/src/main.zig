@@ -65,23 +65,31 @@ fn encode(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8) !void {
     var bitrate_kbps: u32 = DEFAULT_BITRATE_KBPS;
     var in_path: ?[]const u8 = null;
     var out_path: ?[]const u8 = null;
+    var n_positional: usize = 0;
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         if (std.mem.eql(u8, args[i], "-b") and i + 1 < args.len) {
             i += 1;
-            bitrate_kbps = parseUint(u32, args[i]) catch return badUsage(io, "invalid -b value");
-        } else if (in_path == null) {
-            in_path = args[i];
+            bitrate_kbps = parseUint(u32, args[i]) catch return badUsage(io, "invalid -b value", .{});
         } else {
-            out_path = args[i];
+            n_positional += 1;
+            if (in_path == null) {
+                in_path = args[i];
+            } else {
+                out_path = args[i];
+            }
         }
     }
-    if (in_path == null or out_path == null) return badUsage(io, "encode needs <in.wav> <out.opus>");
+    if (in_path == null or out_path == null) return badUsage(io, "encode needs <in.wav> <out.opus>", .{});
+    if (n_positional > 2)
+        return badUsage(io, "encode takes exactly two paths (found {d}); extras are rejected, not silently ignored", .{n_positional});
     if (bitrate_kbps < 1 or bitrate_kbps > 510)
-        return badUsage(io, "bitrate must be 1..510 kbps");
+        return badUsage(io, "bitrate must be 1..510 kbps", .{});
 
     const wav = try readWav(io, gpa, in_path.?);
     defer gpa.free(wav.samples);
+    if (wav.samples.len == 0)
+        return badUsage(io, "input WAV has no samples", .{});
 
     // Resample to 48 kHz if the file is not already there.
     const resampled = if (wav.rate != ENC_RATE) blk: {
@@ -134,25 +142,31 @@ fn decode(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8) !void {
     var channels: u8 = DEFAULT_CHANNELS;
     var in_path: ?[]const u8 = null;
     var out_path: ?[]const u8 = null;
+    var n_positional: usize = 0;
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         if (std.mem.eql(u8, args[i], "-r") and i + 1 < args.len) {
             i += 1;
-            out_rate = parseUint(u32, args[i]) catch return badUsage(io, "invalid -r value");
+            out_rate = parseUint(u32, args[i]) catch return badUsage(io, "invalid -r value", .{});
         } else if (std.mem.eql(u8, args[i], "-c") and i + 1 < args.len) {
             i += 1;
-            const c: u32 = parseUint(u32, args[i]) catch return badUsage(io, "invalid -c value");
-            if (c != 1 and c != 2) return badUsage(io, "channels must be 1 or 2");
+            const c: u32 = parseUint(u32, args[i]) catch return badUsage(io, "invalid -c value", .{});
+            if (c != 1 and c != 2) return badUsage(io, "channels must be 1 or 2", .{});
             channels = @intCast(c);
-        } else if (in_path == null) {
-            in_path = args[i];
         } else {
-            out_path = args[i];
+            n_positional += 1;
+            if (in_path == null) {
+                in_path = args[i];
+            } else {
+                out_path = args[i];
+            }
         }
     }
-    if (in_path == null or out_path == null) return badUsage(io, "decode needs <in.opus> <out.wav>");
+    if (in_path == null or out_path == null) return badUsage(io, "decode needs <in.opus> <out.wav>", .{});
+    if (n_positional > 2)
+        return badUsage(io, "decode takes exactly two paths (found {d}); extras are rejected, not silently ignored", .{n_positional});
     if (std.mem.findScalar(u32, &opus.SampleRates, out_rate) == null)
-        return badUsage(io, "rate must be 8000/12000/16000/24000/48000 (QEXT 96 kHz is off in this build)");
+        return badUsage(io, "rate must be 8000/12000/16000/24000/48000 (QEXT 96 kHz is off in this build)", .{});
 
     const data = try std.Io.Dir.cwd().readFileAlloc(io, in_path.?, gpa, .unlimited);
     defer gpa.free(data);
@@ -199,10 +213,9 @@ const Wav = struct {
     channels: u8,
     samples: []i16, // interleaved, owned by the caller (gpa)
 
-    fn readFrom(io: std.Io, gpa: std.mem.Allocator, path: []const u8) !Wav {
-        const data = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .unlimited);
-        defer gpa.free(data);
-
+    /// Pure parser over the file bytes (the unit tests drive this
+    /// directly with crafted buffers).
+    fn parse(data: []const u8, gpa: std.mem.Allocator) !Wav {
         if (data.len < 44 or !std.mem.eql(u8, data[0..4], "RIFF") or !std.mem.eql(u8, data[8..12], "WAVE"))
             return error.NotAWave;
 
@@ -220,10 +233,21 @@ const Wav = struct {
             if (std.mem.eql(u8, id, "fmt ")) {
                 if (body.len < 16) return error.BadWave;
                 const audio_fmt = readU16le(body[0..2]);
-                if (audio_fmt != 1) return error.NotPcm; // 1 == PCM
-                channels = body[2];
+                // The channels/rate/bits offsets are identical in
+                // WAVE_FORMAT_PCM (16-byte body) and
+                // WAVE_FORMAT_EXTENSIBLE (40-byte body).
+                const ch16 = readU16le(body[2..4]); // it is a u16, read it as one
                 rate = readU32le(body[4..8]);
                 bits = readU16le(body[14..16]);
+                // WAVEFORMATEXTENSIBLE: 38-byte body, sub-format GUID at
+                // offset 22, first two bytes carry the real format (1 = PCM).
+                if (audio_fmt != 1 and !(
+                    audio_fmt == 0xFFFE and body.len >= 38 and
+                    body[22] == 1 and body[23] == 0
+                )) return error.NotPcm;
+                if (ch16 != 1 and ch16 != 2) return error.UnsupportedChannels;
+                if (rate == 0) return error.BadWave; // would divide by zero in the resampler
+                channels = @intCast(ch16);
                 saw_fmt = true;
             } else if (std.mem.eql(u8, id, "data")) {
                 if (!saw_fmt) return error.BadWave;
@@ -238,16 +262,28 @@ const Wav = struct {
         }
         return error.NoDataChunk;
     }
+
+    fn readFrom(io: std.Io, gpa: std.mem.Allocator, path: []const u8) !Wav {
+        const data = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .unlimited);
+        defer gpa.free(data);
+        return parse(data, gpa);
+    }
 };
 
 fn readWav(io: std.Io, gpa: std.mem.Allocator, path: []const u8) !Wav {
-    return Wav.readFrom(io, gpa, path) catch |err| switch (err) {
+    const data = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .unlimited);
+    defer gpa.free(data);
+    return Wav.parse(data, gpa) catch |err| switch (err) {
         error.NotAWave => {
             try printErr(io, "wavopus: {s} is not a RIFF/WAVE file\n", .{path});
             return err;
         },
         error.NotPcm, error.Not16BitPcm => {
             try printErr(io, "wavopus: only 16-bit PCM WAV is supported (no float/8-bit/IMA)\n", .{});
+            return err;
+        },
+        error.UnsupportedChannels => {
+            try printErr(io, "wavopus: mono or stereo only\n", .{});
             return err;
         },
         else => err,
@@ -369,9 +405,11 @@ fn usage(io: std.Io) !void {
     try printOut(io, "{s}", .{text});
 }
 
-fn badUsage(io: std.Io, msg: []const u8) error{WriteFailed}!void {
-    printErr(io, "wavopus: {s}\n", .{msg}) catch return error.WriteFailed;
-    usage(io) catch return error.WriteFailed;
+fn badUsage(io: std.Io, comptime msg: []const u8, args: anytype) void {
+    // Prints and exits; there is no recoverable path, so an error set
+    // would be dead weight. Callers use `return badUsage(...)`.
+    printErr(io, "wavopus: " ++ msg ++ "\n", args) catch {};
+    usage(io) catch {};
     std.process.exit(2);
 }
 
@@ -394,7 +432,7 @@ fn printErr(io: std.Io, comptime fmt: []const u8, args: anytype) !void {
 // ---------------------------------------------------------------------
 
 test "resampleLinear: same rate is identity" {
-    const gpa = std.heap.page_allocator;
+    const gpa = std.testing.allocator;
     const in = [_]i16{ 0, 100, -100, 200 };
     const out = try resampleLinear(gpa, &in, 1, 48_000, 48_000);
     defer gpa.free(out);
@@ -402,7 +440,7 @@ test "resampleLinear: same rate is identity" {
 }
 
 test "resampleLinear: half rate halves the length" {
-    const gpa = std.heap.page_allocator;
+    const gpa = std.testing.allocator;
     const in = [_]i16{ 0, 100, 200, 300, 400, 500, 600, 700 };
     const out = try resampleLinear(gpa, &in, 1, 48_000, 24_000);
     defer gpa.free(out);
@@ -410,7 +448,7 @@ test "resampleLinear: half rate halves the length" {
 }
 
 test "wav round trip: encode a 20 ms tone, decode it back" {
-    const gpa = std.heap.page_allocator;
+    const gpa = std.testing.allocator;
     // 20 ms of 440 Hz, mono, 48 kHz = one valid Opus frame (960 samples).
     const n: usize = 960;
     const pcm = try gpa.alloc(i16, n);
@@ -430,4 +468,165 @@ test "wav round trip: encode a 20 ms tone, decode it back" {
     defer gpa.free(out);
     const got = try dec.decode(pkt, out);
     try std.testing.expectEqual(n, got);
+}
+
+// ---------------------------------------------------------------------
+// WAV parser tests (crafted buffers drive Wav.parse directly)
+// ---------------------------------------------------------------------
+
+/// Fills `buf` with a minimal RIFF/WAVE file: fmt chunk (PCM or
+/// EXTENSIBLE) + data chunk. Returns the used prefix.
+fn buildWav(
+    buf: []u8,
+    fmt_tag: u16,
+    channels: u16,
+    rate: u32,
+    bits: u16,
+    ext_subformat_hi: u8, // first byte of the EXTENSIBLE sub-format GUID (1 = PCM)
+    data: []const u8,
+) []u8 {
+    var pos: usize = 0;
+    @memcpy(buf[pos..][0..4], "RIFF");
+    pos += 4;
+    const riff_size_at = pos;
+    pos += 4;
+    @memcpy(buf[pos..][0..4], "WAVE");
+    pos += 4;
+    @memcpy(buf[pos..][0..4], "fmt ");
+    pos += 4;
+    const fmt_size: u32 = if (fmt_tag == 0xFFFE) 38 else 16;
+    writeU32le(buf[pos..][0..4], fmt_size);
+    pos += 4;
+    writeU16le(buf[pos..][0..2], fmt_tag);
+    pos += 2;
+    writeU16le(buf[pos..][0..2], channels);
+    pos += 2;
+    writeU32le(buf[pos..][0..4], rate);
+    pos += 4;
+    writeU32le(buf[pos..][0..4], rate * channels * 2);
+    pos += 4;
+    writeU16le(buf[pos..][0..2], channels * 2);
+    pos += 2;
+    writeU16le(buf[pos..][0..2], bits);
+    pos += 2;
+    if (fmt_tag == 0xFFFE) {
+        writeU16le(buf[pos..][0..2], bits); // valid bits
+        pos += 2;
+        writeU32le(buf[pos..][0..4], 0); // channel mask
+        pos += 4;
+        buf[pos] = ext_subformat_hi;
+        buf[pos + 1] = 0;
+        @memset(buf[pos + 2 .. pos + 16], 0); // rest of the GUID
+        pos += 16;
+    }
+    @memcpy(buf[pos..][0..4], "data");
+    pos += 4;
+    writeU32le(buf[pos..][0..4], @intCast(data.len));
+    pos += 4;
+    @memcpy(buf[pos..][0 .. data.len], data);
+    pos += data.len;
+    writeU32le(buf[riff_size_at..][0..4], @intCast(pos - 8));
+    return buf[0..pos];
+}
+
+test "wav: parse a standard 16-bit PCM header" {
+    const gpa = std.testing.allocator;
+    var buf: [100]u8 = undefined;
+    const data = [_]u8{ 0x12, 0x34, 0xEF, 0x12 }; // 2 x i16: 0x3412, 0x12ef
+    const wav_bytes = buildWav(&buf, 1, 2, 44_100, 16, 0, &data);
+    const wav = try Wav.parse(wav_bytes, gpa);
+    defer gpa.free(wav.samples);
+    try std.testing.expectEqual(@as(u32, 44_100), wav.rate);
+    try std.testing.expectEqual(@as(u8, 2), wav.channels);
+    try std.testing.expectEqualSlices(i16, &[_]i16{ 0x3412, 0x12ef }, wav.samples);
+}
+
+test "wav: odd-sized chunks are word-aligned" {
+    // fmt(16) + a 3-byte LIST chunk (odd size, padded) + data.
+    const gpa = std.testing.allocator;
+    var raw: [100]u8 = undefined;
+    const data = [_]u8{ 1, 0, 2, 0 };
+    var pos: usize = 0;
+    @memcpy(raw[pos..][0..4], "RIFF");
+    pos += 4;
+    const riff_size_at = pos;
+    pos += 4;
+    @memcpy(raw[pos..][0..4], "WAVE");
+    pos += 4;
+    @memcpy(raw[pos..][0..4], "fmt ");
+    pos += 4;
+    writeU32le(raw[pos..][0..4], 16);
+    pos += 4;
+    writeU16le(raw[pos..][0..2], 1);
+    pos += 2;
+    writeU16le(raw[pos..][0..2], 1); // mono
+    pos += 2;
+    writeU32le(raw[pos..][0..4], 48_000);
+    pos += 4;
+    writeU32le(raw[pos..][0..4], 48_000 * 2);
+    pos += 4;
+    writeU16le(raw[pos..][0..2], 2);
+    pos += 2;
+    writeU16le(raw[pos..][0..2], 16);
+    pos += 2;
+    @memcpy(raw[pos..][0..4], "LIST");
+    pos += 4;
+    writeU32le(raw[pos..][0..4], 3); // odd chunk size
+    pos += 4;
+    @memcpy(raw[pos..][0..3], "abc");
+    pos += 3;
+    pos += 1; // word-alignment pad
+    @memcpy(raw[pos..][0..4], "data");
+    pos += 4;
+    writeU32le(raw[pos..][0..4], @intCast(data.len));
+    pos += 4;
+    @memcpy(raw[pos..][0..data.len], &data);
+    pos += data.len;
+    writeU32le(raw[riff_size_at..][0..4], @intCast(pos - 8));
+    const wav = try Wav.parse(raw[0..pos], gpa);
+    defer gpa.free(wav.samples);
+    try std.testing.expectEqual(@as(u32, 48_000), wav.rate);
+    try std.testing.expectEqualSlices(i16, &[_]i16{ 1, 2 }, wav.samples);
+}
+
+test "wav: zero channels is rejected, not a division by zero" {
+    var buf: [100]u8 = undefined;
+    const wav_bytes = buildWav(&buf, 1, 0, 44_100, 16, 0, &[_]u8{ 0, 0 });
+    try std.testing.expectError(
+        error.UnsupportedChannels,
+        Wav.parse(wav_bytes, std.testing.allocator),
+    );
+}
+
+test "wav: zero sample rate is rejected, not an infinite resample" {
+    var buf: [100]u8 = undefined;
+    const wav_bytes = buildWav(&buf, 1, 1, 0, 16, 0, &[_]u8{ 0, 0 });
+    try std.testing.expectError(error.BadWave, Wav.parse(wav_bytes, std.testing.allocator));
+}
+
+test "wav: more than two channels is rejected" {
+    var buf: [100]u8 = undefined;
+    const wav_bytes = buildWav(&buf, 1, 6, 48_000, 16, 0, &[_]u8{ 0, 0 });
+    try std.testing.expectError(
+        error.UnsupportedChannels,
+        Wav.parse(wav_bytes, std.testing.allocator),
+    );
+}
+
+test "wav: WAVE_FORMAT_EXTENSIBLE with PCM sub-format is accepted" {
+    const gpa = std.testing.allocator;
+    var buf: [100]u8 = undefined;
+    const data = [_]u8{ 0x00, 0x40 }; // one i16: 0x4000
+    const wav_bytes = buildWav(&buf, 0xFFFE, 1, 48_000, 16, 1, &data);
+    const wav = try Wav.parse(wav_bytes, gpa);
+    defer gpa.free(wav.samples);
+    try std.testing.expectEqual(@as(u32, 48_000), wav.rate);
+    try std.testing.expectEqualSlices(i16, &[_]i16{ 0x4000 }, wav.samples);
+}
+
+test "wav: WAVE_FORMAT_EXTENSIBLE with a non-PCM sub-format is rejected" {
+    var buf: [100]u8 = undefined;
+    const data = [_]u8{ 0, 0 };
+    const wav_bytes = buildWav(&buf, 0xFFFE, 1, 48_000, 32, 3, &data); // 3 = IEEE float
+    try std.testing.expectError(error.NotPcm, Wav.parse(wav_bytes, std.testing.allocator));
 }
