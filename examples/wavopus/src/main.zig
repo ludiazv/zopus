@@ -10,14 +10,17 @@
 //!   * WAV: RIFF, 16-bit PCM, mono or stereo, any sample rate (the
 //!     encoder always runs at 48 kHz, so other rates get a demo-grade
 //!     linear resample on the way in).
-//!   * Opus: raw length-prefixed packets - each packet stored as
+//!   * zop: a 16-byte header (magic, pre-skip, rate, channels, frame
+//!     length) followed by length-prefixed packets, each stored as
 //!     [u32 little-endian byte length][packet bytes]. This is not the
 //!     Ogg container; it is just enough framing for the two files to
-//!     round-trip. (A real product would write Ogg/Opus.)
+//!     round-trip - including the codec's pre-skip, so the decoded
+//!     WAV lines up with the input. (A real product would write
+//!     Ogg/Opus, which carries the same pre-skip in its header.)
 //!
 //! Usage:
-//!   wavopus encode <in.wav> <out.opus> [-b kbps]
-//!   wavopus decode <in.opus> <out.wav> [-r rate] [-c channels]
+//!   wavopus encode <in.wav> <out.zop> [-b kbps]
+//!   wavopus decode <in.zop> <out.wav> [-r rate] [-c channels]
 
 const std = @import("std");
 const zopus = @import("zopus");
@@ -110,8 +113,20 @@ fn encode(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8) !void {
     const pkt_buf = try gpa.alloc(u8, 4096);
     defer gpa.free(pkt_buf);
 
+    // The codec's delay in samples per channel: the decoded stream
+    // starts this far behind the input, so record it for the decoder.
+    const preskip: u32 = @as(u32, @intCast(try enc.getLookahead()));
+    var hdr: [16]u8 = undefined;
+    writeHeader(&hdr, .{
+        .preskip = preskip,
+        .rate = ENC_RATE,
+        .channels = wav.channels,
+        .frame_ms = @intCast(FRAME_MS),
+    });
+
     var file = try std.Io.Dir.cwd().createFile(io, out_path.?, .{});
     defer file.close(io);
+    try file.writeStreamingAll(io, &hdr);
 
     var offset: usize = 0;
     var n_frames: usize = 0;
@@ -128,8 +143,8 @@ fn encode(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8) !void {
     }
     try printErr(
         io,
-        "wavopus: wrote {d} frames (20 ms, {d} kbps, {s}) -> {s}\n",
-        .{ n_frames, bitrate_kbps, chName(wav.channels), out_path.? },
+        "wavopus: wrote {d} frames (20 ms, {d} kbps, {s}, pre-skip {d} samples) -> {s}\n",
+        .{ n_frames, bitrate_kbps, chName(wav.channels), preskip, out_path.? },
     );
 }
 
@@ -140,6 +155,8 @@ fn encode(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8) !void {
 fn decode(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8) !void {
     var out_rate: u32 = DEFAULT_OUT_RATE;
     var channels: u8 = DEFAULT_CHANNELS;
+    var rate_given = false;
+    var channels_given = false;
     var in_path: ?[]const u8 = null;
     var out_path: ?[]const u8 = null;
     var n_positional: usize = 0;
@@ -148,11 +165,13 @@ fn decode(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8) !void {
         if (std.mem.eql(u8, args[i], "-r") and i + 1 < args.len) {
             i += 1;
             out_rate = parseUint(u32, args[i]) catch return badUsage(io, "invalid -r value", .{});
+            rate_given = true;
         } else if (std.mem.eql(u8, args[i], "-c") and i + 1 < args.len) {
             i += 1;
             const c: u32 = parseUint(u32, args[i]) catch return badUsage(io, "invalid -c value", .{});
             if (c != 1 and c != 2) return badUsage(io, "channels must be 1 or 2", .{});
             channels = @intCast(c);
+            channels_given = true;
         } else {
             n_positional += 1;
             if (in_path == null) {
@@ -162,27 +181,102 @@ fn decode(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8) !void {
             }
         }
     }
-    if (in_path == null or out_path == null) return badUsage(io, "decode needs <in.opus> <out.wav>", .{});
+    if (in_path == null or out_path == null) return badUsage(io, "decode needs <in.zop> <out.wav>", .{});
     if (n_positional > 2)
         return badUsage(io, "decode takes exactly two paths (found {d}); extras are rejected, not silently ignored", .{n_positional});
-    if (std.mem.findScalar(u32, &opus.SampleRates, out_rate) == null)
-        return badUsage(io, "rate must be 8000/12000/16000/24000/48000 (QEXT 96 kHz is off in this build)", .{});
 
     const data = try std.Io.Dir.cwd().readFileAlloc(io, in_path.?, gpa, .unlimited);
     defer gpa.free(data);
 
+    // The container records the rate/channels it was encoded for; the
+    // flags, when given, override it.
+    const hdr = try readHeader(data);
+    if (!rate_given) out_rate = hdr.rate;
+    if (!channels_given) channels = hdr.channels;
+    if (std.mem.findScalar(u32, &opus.SampleRates, out_rate) == null)
+        return badUsage(io, "rate must be 8000/12000/16000/24000/48000 (QEXT 96 kHz is off in this build)", .{});
+    if (channels != 1 and channels != 2)
+        return badUsage(io, "channels must be 1 or 2", .{});
+
     // --- the actual zopus usage, decode side ---
-    var dec = try opus.Decoder.init(out_rate, channels);
+    const pcm = try decodeData(gpa, data, out_rate, channels, hdr.preskip);
+    defer gpa.free(pcm);
+
+    try writeWav(io, out_path.?, out_rate, pcm, channels);
+    const ms: f64 = (@as(f64, @floatFromInt(pcm.len)) / @as(f64, @floatFromInt(channels)) / @as(f64, @floatFromInt(out_rate))) * 1000;
+    try printErr(
+        io,
+        "wavopus: {d} Hz {s} PCM ({d:.1} ms, pre-skip {d} samples dropped) -> {s}\n",
+        .{ out_rate, chName(channels), ms, hdr.preskip * channels, out_path.? },
+    );
+}
+
+// ---------------------------------------------------------------------
+// .zop container: 16-byte header + length-prefixed Opus packets.
+//
+//   [0..6]   "ZOPUS1" magic
+//   [6..10]  u32 LE pre-skip: samples per channel to drop from the
+//            decoded stream (the codec's OPUS_GET_LOOKAHEAD delay)
+//   [10..14] u32 LE sample rate to decode at
+//   [14]     u8   channels
+//   [15]     u8   frame length in ms
+//
+// The pre-skip is what makes a WAV->WAV round trip aligned: the first
+// samples of the decoded stream are the codec filling its delay
+// buffer, not the input.
+// ---------------------------------------------------------------------
+
+const MAGIC: []const u8 = "ZOPUS1";
+const HEADER_LEN: usize = 16;
+
+const ContainerHeader = struct {
+    preskip: u32,
+    rate: u32,
+    channels: u8,
+    frame_ms: u8,
+};
+
+fn writeHeader(buf: []u8, h: ContainerHeader) void {
+    @memcpy(buf[0..6], MAGIC);
+    writeU32le(buf[6..10], h.preskip);
+    writeU32le(buf[10..14], h.rate);
+    buf[14] = h.channels;
+    buf[15] = h.frame_ms;
+}
+
+fn readHeader(data: []const u8) error{BadOpusFile}!ContainerHeader {
+    if (data.len < HEADER_LEN or !std.mem.eql(u8, data[0..6], MAGIC))
+        return error.BadOpusFile;
+    return .{
+        .preskip = readU32le(data[6..10]),
+        .rate = readU32le(data[10..14]),
+        .channels = data[14],
+        .frame_ms = data[15],
+    };
+}
+
+/// Decodes a whole container (header + packets) into interleaved PCM,
+/// dropping the pre-skip. The result is owned by gpa. The decode
+/// buffer is sized for 120 ms - the largest legal Opus packet - so
+/// streams using 60 ms frames (common in real .opus files) work too.
+fn decodeData(
+    gpa: std.mem.Allocator,
+    data: []const u8,
+    rate: u32,
+    channels: u8,
+    preskip: u32,
+) ![]i16 {
+    var dec = try opus.Decoder.init(rate, channels);
     defer dec.deinit();
 
-    const frame: usize = out_rate / 1000 * FRAME_MS * channels;
+    const frame: usize = rate / 1000 * 120 * channels;
     const frame_buf = try gpa.alloc(i16, frame);
     defer gpa.free(frame_buf);
 
     var pcm = std.ArrayList(i16).empty;
     defer pcm.deinit(gpa);
 
-    var pos: usize = 0;
+    var pos: usize = HEADER_LEN;
     var n_packets: usize = 0;
     while (pos + 4 <= data.len) {
         const len = readU32le(data[pos .. pos + 4]);
@@ -195,13 +289,10 @@ fn decode(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8) !void {
     }
     if (n_packets == 0) return error.BadOpusFile;
 
-    try writeWav(io, out_path.?, out_rate, pcm.items, channels);
-    const ms: f64 = (@as(f64, @floatFromInt(pcm.items.len)) / @as(f64, @floatFromInt(channels)) / @as(f64, @floatFromInt(out_rate))) * 1000;
-    try printErr(
-        io,
-        "wavopus: {d} packets -> {d} Hz {s} PCM ({d:.1} ms) -> {s}\n",
-        .{ n_packets, out_rate, chName(channels), ms, out_path.? },
-    );
+    const start: usize = @min(@as(usize, preskip) * channels, pcm.items.len);
+    const out = try gpa.alloc(i16, pcm.items.len - start);
+    @memcpy(out, pcm.items[start..]);
+    return out; // owned by the caller (gpa)
 }
 
 // ---------------------------------------------------------------------
@@ -392,15 +483,15 @@ fn chName(channels: u8) []const u8 {
 fn usage(io: std.Io) !void {
     const text =
         \\Usage:
-        \\  wavopus encode <in.wav> <out.opus> [-b kbps]     (default 32)
-        \\  wavopus decode <in.opus> <out.wav> [-r rate] [-c channels]
+        \\  wavopus encode <in.wav> <out.zop> [-b kbps]     (default 32)
+        \\  wavopus decode <in.zop> <out.wav> [-r rate] [-c channels]
         \\
         \\Input: 16-bit PCM WAV, mono or stereo. Non-48 kHz input is
         \\linear-resampled to 48 kHz (demo-grade) before encoding.
-        \\Decoding: -r is the output sample rate (8000/12000/16000/24000/48000,
-        \\default 48000), -c the channel count (1 or 2, default 2). Opus
-        \\packets do not carry the original rate/channels, so choose them.
-        \\Opus file: raw length-prefixed packets, [u32 LE len][bytes]...
+        \\Decoding: the .zop header records the rate/channels it was
+        \\encoded for; -r and -c override it when given.
+        \\zop file: 16-byte header (magic, pre-skip, rate, channels,
+        \\frame ms) + [u32 LE len][packet bytes]... Not Ogg/Opus.
     ;
     try printOut(io, "{s}", .{text});
 }
@@ -629,4 +720,60 @@ test "wav: WAVE_FORMAT_EXTENSIBLE with a non-PCM sub-format is rejected" {
     const data = [_]u8{ 0, 0 };
     const wav_bytes = buildWav(&buf, 0xFFFE, 1, 48_000, 32, 3, &data); // 3 = IEEE float
     try std.testing.expectError(error.NotPcm, Wav.parse(wav_bytes, std.testing.allocator));
+}
+
+// ---------------------------------------------------------------------
+// container tests
+// ---------------------------------------------------------------------
+
+test "container: header round trip" {
+    var hdr: [16]u8 = undefined;
+    writeHeader(&hdr, .{ .preskip = 312, .rate = 48_000, .channels = 2, .frame_ms = 20 });
+    const h = try readHeader(&hdr);
+    try std.testing.expectEqual(@as(u32, 312), h.preskip);
+    try std.testing.expectEqual(@as(u32, 48_000), h.rate);
+    try std.testing.expectEqual(@as(u8, 2), h.channels);
+    try std.testing.expectEqual(@as(u8, 20), h.frame_ms);
+}
+
+test "container: a short or badly-magic file is rejected" {
+    var hdr: [16]u8 = undefined;
+    writeHeader(&hdr, .{ .preskip = 0, .rate = 48_000, .channels = 1, .frame_ms = 20 });
+    hdr[0] = 'X';
+    try std.testing.expectError(error.BadOpusFile, readHeader(&hdr));
+    try std.testing.expectError(error.BadOpusFile, readHeader(hdr[0..8]));
+}
+
+test "container: 60 ms packets decode (buffer sized for the 120 ms max)" {
+    // The old decode buffer was 20 ms; a legal 60 ms packet failed it
+    // with BufferTooSmall. Real .opus files use 60 ms frames often.
+    const gpa = std.testing.allocator;
+    const n: usize = 48_000 / 1000 * 60; // one 60 ms mono frame
+
+    const pcm = try gpa.alloc(i16, n);
+    defer gpa.free(pcm);
+    for (pcm, 0..) |*s, i| s.* = @intFromFloat(10000 * std.math.sin(@as(f64, @floatFromInt(i)) * std.math.pi * 2 * 440 / 48_000));
+
+    var enc = try opus.Encoder.init(48_000, 1, .audio);
+    defer enc.deinit();
+    try enc.setBitrate(32_000);
+    const preskip: u32 = @as(u32, @intCast(try enc.getLookahead()));
+
+    const pkt_buf = try gpa.alloc(u8, 4096);
+    defer gpa.free(pkt_buf);
+    var buf: [16 + 2 * (4 + 4096)]u8 = undefined;
+    writeHeader(&buf, .{ .preskip = preskip, .rate = 48_000, .channels = 1, .frame_ms = 60 });
+    var pos: usize = 16;
+    // two consecutive 60 ms packets
+    for (0..2) |_| {
+        const pkt = try enc.encode(pcm, pkt_buf);
+        writeU32le(buf[pos..][0..4], @intCast(pkt.len));
+        pos += 4;
+        @memcpy(buf[pos..][0 .. pkt.len], pkt);
+        pos += pkt.len;
+    }
+
+    const out = try decodeData(gpa, buf[0..pos], 48_000, 1, preskip);
+    defer gpa.free(out);
+    try std.testing.expectEqual(2 * n - preskip, out.len);
 }
