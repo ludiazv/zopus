@@ -458,3 +458,134 @@ and bump the magic to `ZOPUS2`.
 2. H2: scale the pre-skip by `out_rate / 48000`; add a test that encodes at 48 kHz, decodes
    at 8/24 kHz, and asserts the peak/click index; document the field's unit.
 3. Nits 1–4 in one docs/UX commit; nit 5 (`b.graph.zig_exe`) in the root-build commit.
+
+---
+
+# Round 3 — the second-pass fixes (`3b8eb30..45f8b30`), re-verified
+
+Fresh clone of `HEAD = 45f8b30 READMEs: header field is reserved, pre-skip is rate-scaled`
+(`/tmp/zv7`, plus `/tmp/zv8` with `zig-pkg/` deleted for the dependency-store probe), cold
+local caches, `ZIG_GLOBAL_CACHE_DIR` pointed at fresh dirs, offline runs under `unshare -rn`.
+Library sources untouched since `3d478a2` (`git diff --stat 3d478a2..45f8b30`: 2 READMEs,
+`doc/REVIEW.md`, `examples/wavopus/src/main.zig`, `build.zig`).
+
+## K. Both round-2 defects are fixed — reproduced
+
+**H1 (extensible layout).** Parser now requires `body.len >= 40`,
+`readU16le(body[16..18]) == 22`, `body[24] == 1 && body[25] == 0`; the fixture writes
+`cbSize=22` / 40-byte body; a hand-built spec fixture test (independent of `buildWav`)
+pins it. My own probes against files written by `struct.pack` (not by their code):
+
+| input (all `wFormatTag=0xFFFE`, 48 kHz) | result |
+| --- | --- |
+| 40-byte body, `cbSize=22`, mask `0x3`, GUID `00000001-0000-0010-8000-00aa00389b71`, 16-bit stereo | `wrote 2 frames … stereo` ✓ (was `error: NotPcm`) |
+| same, mono, mask `0x4` | encodes ✓ |
+| IEEE-float GUID (`00000003-…`) | `only 16-bit PCM WAV is supported` ✓ (rejected on the GUID) |
+| 24-bit container | `Not16BitPcm` message ✓ |
+
+**H2 (pre-skip scaling).** `scalePreskip = preskip * rate / 48000`. Click at input sample
+9600 (200 ms), `.zop` pre-skip 312:
+
+| `decode -r` | reported drop | out samples | expected click idx | measured peak idx | delta |
+| --- | --- | --- | --- | --- | --- |
+| 48000 | 312 | 47688 (993.5 ms) | 9600 | 9600 | **0** |
+| 24000 | 156 | 23844 (993.5 ms) | 4800 | 4800 | **0** |
+| 16000 | 104 | 15896 (993.5 ms) | 3200 | 3200 | **0** |
+| 12000 | 78  | 11922 (993.5 ms) | 2400 | 2400 | **0** |
+| 8000  | 52  | 7948 (993.5 ms)  | 1600 | 1600 | **0** |
+
+The `t=0` click decoded at 8 kHz now survives (peak 5206 at index 0 — attenuated by the
+32 kbps narrowband path, present). The channel multiplier is right too: a stereo stream
+decoded `-r 8000` drops 104 elements (52 frames × 2), and `-r 8000 -c 1` drops 52 while
+down-mixing (exit 0).
+
+**Nits from §I, all verified fixed:** `preskip=0xFFFFFFFF` and `preskip=100000` → exit 1
+with `wavopus: not a .zop file (truncated stream, corrupt header, or pre-skip eats the whole
+stream)`; `frame_ms` is now a reserved byte (written 0, non-zero rejected) with a pinned
+test; `readHeader`/`decodeData` failures print a one-line message before the error trace;
+usage says `<out.zop>`; the root `examples` step spawns `b.graph.zig_exe` — with
+`PATH=/usr/bin:/bin` and network it is exit `0`.
+Tests: **17/17** execute and pass (`All 17 tests passed.`), the four new ones being
+spec-extensible parse, reserved-byte rejection, `preskip=0xFFFFFFFF`, preskip scaling.
+
+**Migration matrix at `45f8b30`** (offline, cold local cache): `zig build` →
+`external consumer ok enc=3 dec=960 version=libopus 1.6.1`; `zig build test` exit 0;
+`zig build cross-check` → `T7 1/1/1/1/0` (threshold 8), `T8 … 20.60 dB`,
+`T3 baseline/v2 = 3a30938d9da32aec / 532ffee0a473b88f`, `v3/v4 = ab3865ee919a0af7 /
+bc45ce9033974921`; `zig build -Dtarget=aarch64-linux-gnu aarch64-check` → all 5 checks OK.
+Tree clean after a networked `zig build examples`.
+
+## L. New must-fix — `zig build examples` is not offline-capable from a fresh clone
+
+```
+$ git clone … && cd zopus                      # zig-pkg/ is tracked, so the store is present
+$ unshare -rn zig build examples               # ZIG_GLOBAL_CACHE_DIR=<fresh>
+../../build.zig.zon:36:20: error: unable to discover remote git server capabilities: NameServerFailure
+    .url = "git+https://codeberg.org/ziglang/translate-c#c110300…",
+examples transitive failure          exit=1
+```
+
+Isolated cause (each varied one factor):
+
+| condition | `zig build examples` |
+| --- | --- |
+| fresh clone, cold global cache, **offline** | **exit 1** (dep fetch) |
+| fresh clone, cold global cache, **online** | exit 0 |
+| after a successful offline root `zig build` with the *same* global cache, offline | exit 1 — the root's vendored store is never copied into the global cache |
+| root `zig build` offline with `zig-pkg/` deleted | exit 1 — proves the root build resolves the pin from `<build root>/zig-pkg` |
+
+Zig looks for the vendored store relative to the **build root of the project being built**.
+The root repo tracks `zig-pkg/`, but the example's build root is `examples/wavopus/`, whose
+`zig-pkg/` is git-ignored — so a path-dependency consumer (the example, or any user of
+`zopus`) must fetch `translate_c` from the network the first time. That does not affect the
+library build/tests/cross-check (still fully offline ✓), but it contradicts two claims:
+the READMEs advertise `zig build examples` unconditionally, and `examples/wavopus/README.md`
+says the example "builds everything it needs into `examples/wavopus/.zig-cache`".
+
+Fix options, in my order of preference:
+1. **Drop the nested build.** Compile `examples/wavopus/src/main.zig` inside the root build
+   graph (root `zopus` module + `root_mod.linkLibrary`), and run its tests with
+   `addRunArtifact` like the root tests. No subprocess, no second dependency resolution, no
+   duplicated library build, and it inherits `-Doptimize`/`-Dsimd`. Keep
+   `examples/wavopus/build.zig(.zon)` as the standalone/consumer demo (online, as now).
+2. **Seed the store**: make the root step depend on a step that
+   `cp -a zig-pkg examples/wavopus/zig-pkg` (or symlinks it) before the child build.
+3. **Minimum**: document it — one sentence in both READMEs ("the example resolves
+   `translate_c` from the network on first build; the library itself stays fully offline"),
+   and fix the "builds everything it needs" sentence.
+
+## M. Nits (new, low severity)
+
+1. `readU16le(body[16..18]) == 22` is stricter than the spec ("the `cbSize` member must be
+   **at least** 22"): a 16-bit extensible file with `cbSize=40` (extra bytes after the GUID)
+   is rejected — probe `e_cbsize40.wav` → `only 16-bit PCM WAV is supported`. Use `>= 22`
+   and ignore the tail, or say the exact-22 restriction out loud.
+2. The sub-format test reads only `body[24..26]`: `0xFFFE` + `cbSize=22` +
+   GUID `00070001-0000-0000-0000-000000000000` is accepted as PCM (probe encodes fine).
+   Compare all 16 bytes against `KSDATAFORMAT_SUBTYPE_PCM` — the current form is a
+   "checks less than the comment claims" trap for the next reader.
+3. Rejecting `byte 15 != 0` under the unchanged `ZOPUS1` magic bricks `.zop` files written by
+   the previous commit (they carry 20), and the message blames "bad magic, truncated header,
+   or empty". If a reserved-must-be-zero rule is wanted, the honest signal is `ZOPUS2`; if
+   the magic stays, at least name the reserved byte in the message.
+4. `git describe` is now `0.17-1.6.1-14-g45f8b30` because **two** annotated tags sit on
+   `318cda1` (`1.6.1` and `0.17-1.6.1`); `doc/plan-1.6.1.md:592-593` documents only `1.6.1`.
+   See §N.
+
+## N. On moving the tag — don't
+
+`1.6.1` (and `0.17-1.6.1`) are annotated, carry the acceptance message, and are referenced by
+`doc/plan-1.6.1.md:592-593` plus the recorded `git rev-list --count baseline-1.5.2..1.6.1 =
+10` arithmetic; re-pointing an accepted-closure tag silently invalidates those numbers and
+any verification someone re-runs against the report. If you want a marker for the example
+work, add a *new* annotated tag at `45f8b30` (e.g. `examples-1`) and say in
+`doc/REPORT.md`/`plan-1.6.1.md` that two tags (`1.6.1`, `0.17-1.6.1`) mark `318cda1`, so the
+`git describe` output is expected.
+
+## O. Suggested order
+
+1. L: pick option 1 (root-graph example compile + `addRunArtifact` tests) — it also removes
+   the double build and the `-Doptimize` blindness noted in §I.5; option 3's doc sentence in
+   the same commit either way.
+2. M1–M3 in one small commit (`>= 22`, full 16-byte GUID compare, magic/message honesty).
+3. N: tag + docs note.
