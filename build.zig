@@ -124,6 +124,21 @@ pub fn build(b: *std.Build) !void {
     // automatically (the module itself only references the symbols).
     root_mod.linkLibrary(lib);
 
+    // Ogg: vendored libogg 1.3.6 framing layer (buildLibOgg), its raw
+    // binding (ogg_c) and the public ogg module (src/ogg.zig).
+    const ogg_lib = buildLibOgg(b, target, optimize);
+    const ogg_c = translateOggHeader(b, translate_c, target, optimize);
+    const ogg_mod = b.addModule("ogg", .{
+        .root_source_file = b.path("src/ogg.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    ogg_mod.addImport("opus", opus_mod);
+    ogg_mod.addImport("ogg_c", ogg_c);
+    ogg_mod.link_libc = true;
+    root_mod.addImport("ogg", ogg_mod);
+    root_mod.linkLibrary(ogg_lib);
+
     // B5: library under lib/, public headers under include/opus/.
     b.installArtifact(lib);
     lib.installHeadersDirectory(b.path("third_party/opus/include"), "opus", .{});
@@ -174,16 +189,31 @@ pub fn build(b: *std.Build) !void {
         // (baseline x86_64, SIMD on, Debug): the kernels of other
         // configurations legitimately produce different bytes.
         const test_config_options = b.addOptions();
-        std.Build.Step.Options.addOption(test_config_options, bool, "check_golden_hashes",
-            simd_enabled and
-                target.result.cpu.model == std.Target.Cpu.Model.baseline(.x86_64, target.result.os) and
-                optimize == .debug);
+        std.Build.Step.Options.addOption(test_config_options, bool, "check_golden_hashes", simd_enabled and
+            target.result.cpu.model == std.Target.Cpu.Model.baseline(.x86_64, target.result.os) and
+            optimize == .debug);
         test_mod.addOptions("test_config", test_config_options);
         test_mod.linkLibrary(lib);
         const tests = b.addTest(.{ .name = "test", .root_module = test_mod });
         const run_tests = b.addRunArtifact(tests);
         b.default_step.dependOn(&run_tests.step);
         test_step.dependOn(&run_tests.step);
+
+        // Ogg (Stage 2) tests: writer, PacketReader and Reader.
+        const ogg_test_mod = b.createModule(.{
+            .root_source_file = b.path("tests/ogg_test.zig"),
+            .target = target,
+            .optimize = optimize,
+        });
+        ogg_test_mod.addImport("opus", opus_mod);
+        ogg_test_mod.addImport("ogg", ogg_mod);
+        ogg_test_mod.addImport("ogg_c", ogg_c);
+        ogg_test_mod.linkLibrary(lib);
+        ogg_test_mod.linkLibrary(ogg_lib);
+        const ogg_tests = b.addTest(.{ .name = "ogg_test", .root_module = ogg_test_mod });
+        const run_ogg_tests = b.addRunArtifact(ogg_tests);
+        b.default_step.dependOn(&run_ogg_tests.step);
+        test_step.dependOn(&run_ogg_tests.step);
     }
 
     // B2 regression: the archive must be linkable by an external C
@@ -359,10 +389,10 @@ fn configValues(level: sources.Level, version: []const u8) struct {
         .OPUS_X86_PRESUME_SSE2 = mayHave(level, .{ .x86_sse2, .x86_sse4_1, .x86_avx2 }),
         .OPUS_X86_MAY_HAVE_SSE4_1 = mayHave(level, .{ .x86_sse4_1, .x86_avx2 }),
         .OPUS_X86_PRESUME_SSE4_1 = mayHave(level, .{ .x86_sse4_1, .x86_avx2 }),
-        .OPUS_X86_MAY_HAVE_AVX2 = mayHave(level, .{ .x86_avx2 }),
-        .OPUS_X86_PRESUME_AVX2 = mayHave(level, .{ .x86_avx2 }),
-        .OPUS_ARM_MAY_HAVE_NEON_INTR = mayHave(level, .{ .aarch64_neon }),
-        .OPUS_ARM_PRESUME_NEON_INTR = mayHave(level, .{ .aarch64_neon }),
+        .OPUS_X86_MAY_HAVE_AVX2 = mayHave(level, .{.x86_avx2}),
+        .OPUS_X86_PRESUME_AVX2 = mayHave(level, .{.x86_avx2}),
+        .OPUS_ARM_MAY_HAVE_NEON_INTR = mayHave(level, .{.aarch64_neon}),
+        .OPUS_ARM_PRESUME_NEON_INTR = mayHave(level, .{.aarch64_neon}),
     };
 }
 
@@ -393,6 +423,73 @@ fn translateOpusHeader(
     return translator.mod;
 }
 
+// ---------------------------------------------------------------------------
+// libogg 1.3.6, framing only (third_party/ogg).
+// ---------------------------------------------------------------------------
+
+/// Builds the vendored libogg framing layer into a static library.
+/// Only `src/framing.c` is compiled (with `crctable.h`).
+/// `config_types.h` does not exist in the source tree; it is generated
+/// here from <stdint.h> (as libogg's configure would). `HAVE_CONFIG_H`
+/// is deliberately not defined, so `framing.c` does not look for a
+/// `config.h`.
+/// Generates the `ogg/config_types.h` libogg expects its configure
+/// step to produce (stdint-based integer types), as a build artifact.
+fn oggConfigTypes(b: *std.Build) *std.Build.Step.WriteFile {
+    return b.addWriteFile("ogg/config_types.h", "#ifndef __CONFIG_TYPES_H__\n#define __CONFIG_TYPES_H__\n\n" ++
+        "#include <stdint.h>\n\n" ++
+        "typedef int16_t ogg_int16_t;\n" ++
+        "typedef uint16_t ogg_uint16_t;\n" ++
+        "typedef int32_t ogg_int32_t;\n" ++
+        "typedef uint32_t ogg_uint32_t;\n" ++
+        "typedef int64_t ogg_int64_t;\n" ++
+        "typedef uint64_t ogg_uint64_t;\n\n" ++
+        "#endif\n");
+}
+
+fn buildLibOgg(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) *std.Build.Step.Compile {
+    const c_mod = b.createModule(.{
+        .target = target,
+        .optimize = optimize,
+    });
+    c_mod.link_libc = true;
+    c_mod.sanitize_c = .off;
+
+    const config_types = oggConfigTypes(b);
+    c_mod.addIncludePath(config_types.getDirectory());
+    c_mod.addIncludePath(b.path("third_party/ogg/include"));
+    c_mod.addCSourceFiles(.{
+        .files = &.{"third_party/ogg/src/framing.c"},
+        .flags = &.{"-fno-strict-aliasing"},
+    });
+    return b.addLibrary(.{
+        .name = "ogg",
+        .root_module = c_mod,
+        .linkage = .static,
+    });
+}
+
+/// Translates the vendored libogg public header (ogg/ogg.h, which
+/// pulls in os_types.h; the generated config_types.h only matters
+/// for compiling framing.c, not for the header translation).
+fn translateOggHeader(
+    b: *std.Build,
+    translate_c: *std.Build.Dependency,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+) *std.Build.Module {
+    const translator: Translator = .init(translate_c, .{
+        .name = "ogg_c",
+        .c_source_file = b.path("third_party/ogg/include/ogg/ogg.h"),
+        .target = target,
+        .optimize = optimize,
+        .warnings = .show,
+    });
+    translator.addIncludePath(b.path("third_party/ogg/include"));
+    translator.addIncludePath(oggConfigTypes(b).getDirectory());
+    return translator.mod;
+}
+
 /// T3: the C example links the static library and uses only the public API
 /// (includes <opus/opus.h>, resolved against the emitted include tree, which
 /// mirrors the installed include/opus/ layout). `headers` is the include
@@ -416,8 +513,8 @@ fn buildCExample(
     // include/opus/ layout.
     c_mod.addIncludePath(headers);
     c_mod.addCSourceFiles(.{
-        .files = &.{ "c/main.c" },
-        .flags = &.{ "-fno-strict-aliasing" },
+        .files = &.{"c/main.c"},
+        .flags = &.{"-fno-strict-aliasing"},
     });
     const exe = b.addExecutable(.{
         .name = "opus_c_example",
@@ -720,10 +817,9 @@ fn buildCrossCheck(b: *std.Build, translate_c: *std.Build.Dependency, optimize: 
         // (and without T9's file I/O, so parallel test steps cannot
         // race on a shared temp dir).
         const test_config_options = b.addOptions();
-        std.Build.Step.Options.addOption(test_config_options, bool, "check_golden_hashes",
-            variant.simd_enabled and
-                variant.cpu_model == std.Target.Cpu.Model.baseline(.x86_64, linux_os) and
-                optimize == .debug);
+        std.Build.Step.Options.addOption(test_config_options, bool, "check_golden_hashes", variant.simd_enabled and
+            variant.cpu_model == std.Target.Cpu.Model.baseline(.x86_64, linux_os) and
+            optimize == .debug);
         test_mod.addOptions("test_config", test_config_options);
         test_mod.linkLibrary(lib);
         const test_name = std.fmt.allocPrint(b.allocator, "test_{s}", .{variant.name}) catch @panic("OOM");

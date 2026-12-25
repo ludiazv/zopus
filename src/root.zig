@@ -8,6 +8,7 @@
 //! etc.). The nested `opus` namespace is kept for existing code.
 
 pub const opus = @import("opus");
+pub const ogg = @import("ogg");
 
 pub const Application = opus.Application;
 pub const Decoder = opus.Decoder;

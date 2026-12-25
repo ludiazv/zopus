@@ -1,8 +1,8 @@
 # Plan: zopus changes for zigpipe (`zopus-feedback.md`)
 
 **Date:** 2026-12-25
-**Status:** Stage 1 (codec) implemented in the working tree, uncommitted, under review.
-Stage 2 (Ogg) not started. No tag will be made by the implementer; the owner
+**Status:** Stage 1 (codec) committed (`4b38f35`). Stage 2 (Ogg)
+implemented and tested (see §4.6). No tag will be made by the implementer; the owner
 tags `0.17.1-1.6.1` at the end, once both stages are done.
 **Source:** `zopus-feedback.md`, checked against zopus commit `2468d03`
 (libopus 1.6.1) with Zig 0.17.1. Names/signatures were suggestions; all
@@ -107,7 +107,7 @@ Files: `src/opus.zig` (rewritten), `src/root.zig`, `tests/test.zig`,
   `packetChannels`, `packetBandwidth`, `decodeFec`, caller-memory
   encoder/decoder creation, combined `OpusFileWriter`.
 
-## 4. Stage 2 — Ogg (not started)
+## 4. Stage 2 — Ogg (implemented)
 
 ### 4.1 Vendor libogg and build plumbing
 

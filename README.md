@@ -141,6 +141,25 @@ lines up too). It is not Ogg/Opus (hence the extension): a real
 product would write Ogg, which carries the same pre-skip in its
 header.
 
+### Ogg/Opus (`ogg`)
+
+`zopus.ogg` adds the Ogg container on top of the codec: `ogg.Writer`
+encodes packets into an RFC 7845 file (OpusHead + OpusTags, granule
+positions in 48 kHz samples, one page at least once per
+`max_page_ms`), and `ogg.Reader` decodes a file back to interleaved
+f32 at 48 kHz with pre-skip dropped, the stream end trimmed, and
+seeking with an 80 ms run-up. `ogg.PacketReader` exposes the raw
+packets with their stream positions (`start`, `samples`, `trim_end`,
+`lost_before`) for anything that wants to do its own decoding.
+Framing only: the vendored libogg 1.3.6 (`third_party/ogg`,
+`framing.c` only) handles page/CRC work behind a generated binding;
+no libogg types appear in the public API.
+
+Files are read through a small `ogg.Source` interface (a byte size
+plus a positional read); `ogg.FileSource` and `ogg.SliceSource` are
+ready-made implementations, and custom sources only need to implement
+the interface.
+
 ## Versions and hashes
 
 | Dependency | Version | Hash |
