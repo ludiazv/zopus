@@ -9,7 +9,8 @@
 //! - `OpusHead` alone on the first page (BOS, granule 0, mapping
 //!   family 0), `OpusTags` starts on the second page and ends it
 //!   (granule 0); audio starts on a new page.
-//! - Granule positions count 48 kHz samples and include the pre-skip.
+//! - Granule positions count 48 kHz decoded samples; only the
+//!   final (EOS) granule adds the pre-skip offset.
 //!   A page carries the position of the last packet that ends on it,
 //!   or -1 if none does (libogg handles this from the packet granules
 //!   given to `ogg_stream_packetin`).
@@ -102,15 +103,24 @@ pub const Writer = struct {
             .output_gain = options.output_gain,
             .comments = &.{},
             .tags_buf = &.{},
-            .pending = undefined,
+            .pending = &.{},
         };
         errdefer self.deinitPartial();
 
         // Keep the caller's comments for the header, owned by us.
-        self.comments = try alloc.alloc([]const u8, options.comments.len);
-        for (options.comments, 0..) |comment, i| {
-            self.comments[i] = alloc.dupe(u8, comment) catch return Error.OutOfMemory;
+        var comment_list = std.ArrayList([]const u8).empty;
+        errdefer {
+            for (comment_list.items) |comment| alloc.free(comment);
+            comment_list.deinit(alloc);
         }
+        for (options.comments) |comment| {
+            const duped = try alloc.dupe(u8, comment);
+            comment_list.append(alloc, duped) catch |err| {
+                alloc.free(duped);
+                return err;
+            };
+        }
+        self.comments = try comment_list.toOwnedSlice(alloc);
 
         self.tags_buf = try alloc.alloc(u8, tagsSize(options.comments, opus.versionString()));
         buildTags(self.tags_buf, options.comments, opus.versionString());
@@ -175,9 +185,10 @@ pub const Writer = struct {
         };
 
         if (self.has_pending) {
-            // Granule counts decoded samples (including the pre-skip
-            // samples in the first packet), so it is the cumulative
-            // packet length, without adding pre_skip here.
+            // Granule counts decoded samples only, without the
+            // pre-skip offset: the cumulative packet length, as
+            // libopusenc does. Only the final EOS granule (finish)
+            // adds pre_skip.
             const granule: i64 = @as(i64, @intCast(self.submitted_samples + self.pending_samples));
             try self.packetIn(self.pending[0..self.pending_len], granule, 0, 0);
             self.submitted_samples += self.pending_samples;

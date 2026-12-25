@@ -236,7 +236,9 @@ pub fn build(b: *std.Build) !void {
         const aarch64_check = try buildAarch64Check(b, optimize);
         if (!is_host) {
             const wrapper_check = b.addTest(.{ .name = "wrapper_compile_check", .root_module = opus_mod });
+            const ogg_wrapper_check = b.addTest(.{ .name = "ogg_wrapper_compile_check", .root_module = ogg_mod });
             aarch64_check.dependOn(&wrapper_check.step);
+            aarch64_check.dependOn(&ogg_wrapper_check.step);
         }
     }
 
@@ -797,6 +799,19 @@ fn buildCrossCheck(b: *std.Build, translate_c: *std.Build.Dependency, optimize: 
         opus_mod.addImport("opus_c", opus_c);
         opus_mod.link_libc = true;
 
+        // Per-variant ogg module (vendored libogg framing + binding),
+        // exercised by the per-variant ogg test suite below.
+        const ogg_lib = buildLibOgg(b, target, optimize);
+        const ogg_c = translateOggHeader(b, translate_c, target, optimize);
+        const ogg_mod = b.createModule(.{
+            .root_source_file = b.path("src/ogg.zig"),
+            .target = target,
+            .optimize = optimize,
+        });
+        ogg_mod.addImport("opus", opus_mod);
+        ogg_mod.addImport("ogg_c", ogg_c);
+        ogg_mod.link_libc = true;
+
         // Per-variant tests (T2, T4, T6 at this level).
         const sources_mod = b.createModule(.{
             .root_source_file = b.path("build/sources.zig"),
@@ -826,6 +841,22 @@ fn buildCrossCheck(b: *std.Build, translate_c: *std.Build.Dependency, optimize: 
         const tests = b.addTest(.{ .name = test_name, .root_module = test_mod });
         const run_tests = b.addRunArtifact(tests);
         cross.dependOn(&run_tests.step);
+
+        // Per-variant ogg tests (round trips, positions, seek, damage).
+        const ogg_test_mod = b.createModule(.{
+            .root_source_file = b.path("tests/ogg_test.zig"),
+            .target = target,
+            .optimize = optimize,
+        });
+        ogg_test_mod.addImport("opus", opus_mod);
+        ogg_test_mod.addImport("ogg", ogg_mod);
+        ogg_test_mod.addImport("ogg_c", ogg_c);
+        ogg_test_mod.linkLibrary(lib);
+        ogg_test_mod.linkLibrary(ogg_lib);
+        const ogg_test_name = std.fmt.allocPrint(b.allocator, "ogg_test_{s}", .{variant.name}) catch @panic("OOM");
+        const ogg_tests = b.addTest(.{ .name = ogg_test_name, .root_module = ogg_test_mod });
+        const run_ogg_tests = b.addRunArtifact(ogg_tests);
+        cross.dependOn(&run_ogg_tests.step);
 
         // Per-variant harness (encode/decode/hash entry points for T7/T8).
         const harness_name = std.fmt.allocPrint(b.allocator, "harness_{s}", .{variant.name}) catch @panic("OOM");

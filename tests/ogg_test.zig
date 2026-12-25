@@ -94,7 +94,7 @@ fn sineI16(rate: u32, channels: u8, n: usize) ![]i16 {
 
 /// Encodes `input_samples` of 440 Hz sine (padded with silence as
 /// needed) at 20 ms frames and returns the whole .opus file.
-fn makeFile(rate: u32, channels: u8, input_samples: usize) !std.ArrayList(u8) {
+fn makeFile(rate: u32, channels: u8, input_samples: usize, max_page_ms: u32) !std.ArrayList(u8) {
     var enc = try opus.Encoder.init(rate, channels, .voip);
     defer enc.deinit();
     try enc.setBitrate(24_000);
@@ -110,6 +110,7 @@ fn makeFile(rate: u32, channels: u8, input_samples: usize) !std.ArrayList(u8) {
         .input_sample_rate = rate,
         .pre_skip = try enc.preSkip48k(),
         .serial = 42,
+        .max_page_ms = max_page_ms,
     });
     defer writer.deinit();
     try writer.writeHeaders(w);
@@ -142,13 +143,13 @@ fn readAll(data: []const u8) ![]f32 {
 
 test "ogg round trip: exact length for boundary sizes" {
     for ([_]usize{ 0, 1, 959, 960, 961 }) |n| {
-        var file = try makeFile(48_000, 1, n);
+        var file = try makeFile(48_000, 1, n, 1000);
         defer file.deinit(alloc);
         const decoded = try readAll(file.items);
         defer alloc.free(decoded);
         try std.testing.expectEqual(n, decoded.len);
     }
-    var file = try makeFile(48_000, 1, 48_000);
+    var file = try makeFile(48_000, 1, 48_000, 1000);
     defer file.deinit(alloc);
     const decoded = try readAll(file.items);
     defer alloc.free(decoded);
@@ -157,7 +158,7 @@ test "ogg round trip: exact length for boundary sizes" {
 }
 
 test "ogg round trip: 16 kHz stereo exact length" {
-    var file = try makeFile(16_000, 2, 16_000);
+    var file = try makeFile(16_000, 2, 16_000, 1000);
     defer file.deinit(alloc);
     const decoded = try readAll(file.items);
     defer alloc.free(decoded);
@@ -166,7 +167,7 @@ test "ogg round trip: 16 kHz stereo exact length" {
 }
 
 test "ogg PacketReader: positions, trim and duration" {
-    var file = try makeFile(48_000, 1, 4800);
+    var file = try makeFile(48_000, 1, 4800, 1000);
     defer file.deinit(alloc);
     var src = ogg.SliceSource.init(file.items);
     var reader = try ogg.PacketReader.init(alloc, src.source(), .{});
@@ -190,7 +191,7 @@ test "ogg PacketReader: positions, trim and duration" {
 }
 
 test "ogg Reader: duration without decoding" {
-    var file = try makeFile(48_000, 1, 4800);
+    var file = try makeFile(48_000, 1, 4800, 1000);
     defer file.deinit(alloc);
     var src = ogg.SliceSource.init(file.items);
     var reader = try ogg.Reader.init(alloc, src.source(), .{});
@@ -215,7 +216,7 @@ fn collectFrom(reader: *ogg.Reader, max_samples: usize) ![]f32 {
 }
 
 test "ogg seek matches sequential reading" {
-    var file = try makeFile(48_000, 1, 144_000);
+    var file = try makeFile(48_000, 1, 144_000, 1000);
     defer file.deinit(alloc);
     const seq = try readAll(file.items);
     defer alloc.free(seq);
@@ -277,7 +278,7 @@ test "ogg: click returns at its sample position" {
 }
 
 test "ogg: truncating the last pages plays up to the last complete page" {
-    var file = try makeFile(48_000, 1, 4800);
+    var file = try makeFile(48_000, 1, 4800, 1000);
     defer file.deinit(alloc);
     const full = file.items.len;
     var cut: usize = if (full > 400) full - 400 else 0;
@@ -336,4 +337,462 @@ test "ogg writer: a page at least once per max_page_ms" {
         _ = try pageBody(data, &pos);
     }
     try std.testing.expect(pages >= 6); // 2 header pages + >= 4 audio pages
+}
+
+// ---------------------------------------------------------------------
+// Hostile input: dropped pages, oversized packets, damage, fuzz,
+// allocation-failure injection.
+// ---------------------------------------------------------------------
+
+test "ogg: dropped middle page fills with silence, keeps time" {
+    var file = try makeFile(48_000, 1, 144_000, 250);
+    defer file.deinit(alloc);
+
+    // Walk the pages, remembering the audio pages (all but the two
+    // header pages) with their offsets and granules.
+    const PageInfo = struct { offset: usize, next: usize, granule: i64 };
+    var pages = std.ArrayList(PageInfo).empty;
+    defer pages.deinit(alloc);
+    {
+        var pos: usize = 0;
+        while (pos < file.items.len) {
+            const start = pos;
+            const granule = granuleAt(file.items, start);
+            _ = try pageBody(file.items, &pos);
+            try pages.append(alloc, .{ .offset = start, .next = pos, .granule = granule });
+        }
+    }
+    try std.testing.expect(pages.items.len >= 6);
+    const drop = pages.items[pages.items.len / 2];
+    try std.testing.expect(drop.granule > 0);
+
+    // Splice the page out entirely.
+    var gapped = std.ArrayList(u8).empty;
+    defer gapped.deinit(alloc);
+    try gapped.appendSlice(alloc, file.items[0..drop.offset]);
+    try gapped.appendSlice(alloc, file.items[drop.next..]);
+
+    // PacketReader reports the gap, positions still increase.
+    {
+        var src = ogg.SliceSource.init(gapped.items);
+        var reader = try ogg.PacketReader.init(alloc, src.source(), .{});
+        defer reader.deinit();
+        var saw_gap = false;
+        var prev_start: ?i64 = null;
+        var count: usize = 0;
+        while (try reader.next()) |pkt| {
+            if (pkt.lost_before > 0) saw_gap = true;
+            if (prev_start) |prev| try std.testing.expect(pkt.start > prev);
+            prev_start = pkt.start;
+            count += 1;
+        }
+        try std.testing.expect(saw_gap);
+        try std.testing.expect(count > 0);
+    }
+
+    // Reader plays the whole stream (gap = silence), duration intact.
+    {
+        var src = ogg.SliceSource.init(gapped.items);
+        var reader = try ogg.Reader.init(alloc, src.source(), .{});
+        defer reader.deinit();
+        try std.testing.expectEqual(@as(?u64, 144_000), try reader.duration());
+        const decoded = try readAll(gapped.items);
+        defer alloc.free(decoded);
+        try std.testing.expectEqual(@as(usize, 144_000), decoded.len);
+        // The gap region (audible range of the dropped page) goes
+        // quiet: PLC decays from the previous signal, so check the
+        // second half of the gap.
+        const prev_granule = pages.items[pages.items.len / 2 - 1].granule;
+        const lo: usize = @intCast(@max(0, prev_granule - 312));
+        const hi: usize = @intCast(@max(0, drop.granule - 312));
+        try std.testing.expect(hi > lo);
+        var peak_first: f32 = 0;
+        var peak_second: f32 = 0;
+        for (decoded[lo .. lo + (hi - lo) / 2]) |v| peak_first = @max(peak_first, @abs(v));
+        for (decoded[lo + (hi - lo) / 2 .. hi]) |v| peak_second = @max(peak_second, @abs(v));
+        // PLC decays from the previous signal; the second half of
+        // the gap must be clearly quieter than the first.
+        try std.testing.expect(peak_second < peak_first * 0.5);
+    }
+}
+
+test "ogg: oversized packet on granule -1 pages is skipped" {
+    // Build a file by hand with libogg: headers, then a 66000-byte
+    // packet (spans several pages, most with no packet ending), then
+    // two real packets. The oversized packet must not break reading.
+    const c = @import("ogg_c");
+    var os: c.ogg_stream_state = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), c.ogg_stream_init(&os, 55));
+
+    var aw = try std.Io.Writer.Allocating.initCapacity(alloc, 131072);
+    defer aw.deinit();
+    const w = &aw.writer;
+    var og: c.ogg_page = undefined;
+
+    const packetin = struct {
+        fn run(os_: *c.ogg_stream_state, data: []const u8, granule: i64, bos: bool, eos: bool) !void {
+            var pkt: c.ogg_packet = .{
+                .packet = @constCast(data.ptr),
+                .bytes = @intCast(data.len),
+                .b_o_s = if (bos) 1 else 0,
+                .e_o_s = if (eos) 1 else 0,
+                .granulepos = granule,
+                .packetno = 0,
+            };
+            try std.testing.expectEqual(@as(c_int, 0), c.ogg_stream_packetin(os_, &pkt));
+        }
+    }.run;
+    const flushPages = struct {
+        fn run(w_: anytype, os_: *c.ogg_stream_state, og_: *c.ogg_page) !void {
+            while (c.ogg_stream_flush(os_, og_) == 1) {
+                try w_.writeAll(og_.header[0..@intCast(og_.header_len)]);
+                try w_.writeAll(og_.body[0..@intCast(og_.body_len)]);
+            }
+        }
+    }.run;
+    const pageoutPages = struct {
+        fn run(w_: anytype, os_: *c.ogg_stream_state, og_: *c.ogg_page) !void {
+            while (c.ogg_stream_pageout(os_, og_) == 1) {
+                try w_.writeAll(og_.header[0..@intCast(og_.header_len)]);
+                try w_.writeAll(og_.body[0..@intCast(og_.body_len)]);
+            }
+        }
+    }.run;
+
+    var head: [19]u8 = undefined;
+    @memcpy(head[0..8], "OpusHead");
+    head[8] = 1;
+    head[9] = 1;
+    std.mem.writeInt(u16, head[10..12], 312, .little);
+    std.mem.writeInt(u32, head[12..16], 48_000, .little);
+    std.mem.writeInt(i16, head[16..18], 0, .little);
+    head[18] = 0;
+    try packetin(&os, &head, 0, true, false);
+
+    var tags = std.ArrayList(u8).empty;
+    defer tags.deinit(alloc);
+    try tags.appendSlice(alloc, "OpusTags");
+    try tags.appendSlice(alloc, std.mem.asBytes(&std.mem.nativeToLittle(u32, 6)));
+    try tags.appendSlice(alloc, "manual");
+    try tags.appendSlice(alloc, std.mem.asBytes(&std.mem.nativeToLittle(u32, 0)));
+    try packetin(&os, tags.items, 0, false, false);
+    try flushPages(w, &os, &og);
+
+    // Two real packets (silence, 20 ms each).
+    var enc = try opus.Encoder.init(48_000, 1, .voip);
+    defer enc.deinit();
+    var silence: [960]i16 = undefined;
+    @memset(&silence, 0);
+    const out_buf = try alloc.alloc(u8, opus.max_packet_bytes);
+    defer alloc.free(out_buf);
+    const real1 = try enc.encode(&silence, out_buf);
+    const real1_copy = try alloc.dupe(u8, real1);
+    defer alloc.free(real1_copy);
+    const real2 = try enc.encode(&silence, out_buf);
+    const real2_copy = try alloc.dupe(u8, real2);
+    defer alloc.free(real2_copy);
+
+    // Oversized packet: fills several pages, none ending a packet
+    // until its own final page (granule 960).
+    const big = try alloc.alloc(u8, 66_000);
+    defer alloc.free(big);
+    @memset(big, 0xFF);
+    try packetin(&os, big, 960, false, false);
+    try pageoutPages(w, &os, &og);
+
+    try packetin(&os, real1_copy, 1920, false, false);
+    try packetin(&os, real2_copy, 312 + 1920, false, true);
+    try flushPages(w, &os, &og);
+    _ = c.ogg_stream_clear(&os);
+
+    const data = aw.writer.buffer[0..aw.writer.end];
+    var src = ogg.SliceSource.init(data);
+    var reader = try ogg.PacketReader.init(alloc, src.source(), .{});
+    defer reader.deinit();
+    var count: usize = 0;
+    while (try reader.next()) |pkt| : (count += 1) {
+        if (count == 0) {
+            try std.testing.expectEqual(@as(i64, -312), pkt.start);
+            try std.testing.expectEqual(@as(u32, 960), pkt.samples);
+            try std.testing.expectEqualStrings(real1_copy, pkt.data);
+        } else {
+            try std.testing.expectEqual(@as(i64, 648), pkt.start);
+            // The dropped oversized packet is invisible, so the
+            // stream anchors at the first kept packet and the EOS
+            // granule no longer trims.
+            try std.testing.expectEqual(@as(u32, 0), pkt.trim_end);
+            try std.testing.expectEqualStrings(real2_copy, pkt.data);
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 2), count);
+
+    const decoded = try readAll(data);
+    defer alloc.free(decoded);
+    // Pre-skip (312) dropped: 2 * 960 - 312 samples.
+    try std.testing.expectEqual(@as(usize, 1608), decoded.len);
+}
+
+test "ogg: random bytes never crash" {
+    var seed: u64 = 1;
+    while (seed <= 64) : (seed += 1) {
+        var rng = std.Random.DefaultPrng.init(seed *% 0x9E3779B97F4A7C15);
+        const rand = rng.random();
+        const len = rand.intRangeAtMost(usize, 0, 2048);
+        const data = try alloc.alloc(u8, len);
+        defer alloc.free(data);
+        for (data) |*b| b.* = rand.int(u8);
+        if (len >= 28 and rand.boolean()) {
+            @memcpy(data[0..4], "OggS");
+            data[4] = 0;
+            data[26] = 1;
+            data[27] = 19;
+        }
+        var src = ogg.SliceSource.init(data);
+        if (ogg.PacketReader.init(alloc, src.source(), .{})) |reader| {
+            var r = reader;
+            defer r.deinit();
+            var steps: usize = 0;
+            while (steps < 64 and (r.next() catch break) != null) : (steps += 1) {}
+        } else |_| {}
+        if (ogg.Reader.init(alloc, src.source(), .{})) |reader| {
+            var r = reader;
+            defer r.deinit();
+            var chunk: [256]f32 = undefined;
+            var steps: usize = 0;
+            while (steps < 64) : (steps += 1) {
+                if ((r.read(&chunk) catch break) == 0) break;
+            }
+        } else |_| {}
+    }
+}
+
+test "ogg: single-byte damage never crashes" {
+    var file = try makeFile(48_000, 1, 4800, 1000);
+    defer file.deinit(alloc);
+    var i: usize = 0;
+    while (i < 256) : (i += 1) {
+        const dmg = try alloc.dupe(u8, file.items);
+        defer alloc.free(dmg);
+        dmg[(i * 97 + 13) % dmg.len] ^= @as(u8, @intCast(i % 255)) + 1;
+        var src = ogg.SliceSource.init(dmg);
+        if (ogg.PacketReader.init(alloc, src.source(), .{})) |reader| {
+            var r = reader;
+            defer r.deinit();
+            var steps: usize = 0;
+            while (steps < 64 and (r.next() catch break) != null) : (steps += 1) {}
+        } else |_| {}
+        if (ogg.Reader.init(alloc, src.source(), .{})) |reader| {
+            var r = reader;
+            defer r.deinit();
+            var chunk: [256]f32 = undefined;
+            var steps: usize = 0;
+            while (steps < 64) : (steps += 1) {
+                if ((r.read(&chunk) catch break) == 0) break;
+            }
+        } else |_| {}
+    }
+}
+
+test "ogg: Writer survives allocation failures" {
+    var enc = try opus.Encoder.init(48_000, 1, .voip);
+    defer enc.deinit();
+    const out_buf = try alloc.alloc(u8, opus.max_packet_bytes);
+    defer alloc.free(out_buf);
+    var silence: [960]i16 = undefined;
+    @memset(&silence, 0);
+    const pkt_enc = try enc.encode(&silence, out_buf);
+    const pkt = try alloc.dupe(u8, pkt_enc);
+    defer alloc.free(pkt);
+
+    var fail_at: usize = 0;
+    while (fail_at <= 64) : (fail_at += 1) {
+        var fa = std.testing.FailingAllocator.init(alloc, .{ .fail_index = fail_at });
+        const fa_alloc = fa.allocator();
+        var aw = std.Io.Writer.Allocating.initCapacity(fa_alloc, 4096) catch {
+            continue; // allocation failure before the writer exists
+        };
+        defer aw.deinit();
+        const w = &aw.writer;
+        var writer = ogg.Writer.init(fa_alloc, .{
+            .channels = 1,
+            .input_sample_rate = 48_000,
+            .pre_skip = 312,
+            .serial = 5,
+            .comments = &.{ "ENCODER=failtest", "TITLE=x" },
+        }) catch |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            continue;
+        };
+        defer writer.deinit();
+        writer.writeHeaders(w) catch |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            continue;
+        };
+        writer.writePacket(w, pkt) catch |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            continue;
+        };
+        writer.writePacket(w, pkt) catch |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            continue;
+        };
+        writer.finish(w, 960) catch |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            continue;
+        };
+        break; // fully succeeded with this fail_index
+    }
+    try std.testing.expect(fail_at <= 64);
+}
+
+test "ogg: Reader survives allocation failures" {
+    var file = try makeFile(48_000, 1, 4800, 1000);
+    defer file.deinit(alloc);
+    var fail_at: usize = 0;
+    while (fail_at <= 64) : (fail_at += 1) {
+        var fa = std.testing.FailingAllocator.init(alloc, .{ .fail_index = fail_at });
+        const fa_alloc = fa.allocator();
+        var src = ogg.SliceSource.init(file.items);
+        var reader = ogg.Reader.init(fa_alloc, src.source(), .{}) catch |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            continue;
+        };
+        defer reader.deinit();
+        var chunk: [512]f32 = undefined;
+        var total: usize = 0;
+        while (true) {
+            const n = reader.read(&chunk) catch |err| {
+                try std.testing.expectEqual(error.OutOfMemory, err);
+                break;
+            };
+            if (n == 0) break;
+            total += n;
+        }
+        if (total == 4800) break; // fully read with this fail_index
+        // A mid-read OutOfMemory just retries with the next fail_index.
+    }
+    try std.testing.expect(fail_at <= 64);
+}
+
+// ---------------------------------------------------------------------
+// Interop: external tools, when present. Each sub-check skips (returns
+// early) if its tool is not installed; CI installs them on demand.
+// ---------------------------------------------------------------------
+
+fn haveTool(io: std.Io, name: []const u8) bool {
+    const cmd = std.fmt.allocPrint(alloc, "command -v {s}", .{name}) catch return false;
+    defer alloc.free(cmd);
+    const res = std.process.run(alloc, io, .{
+        .argv = &.{ "sh", "-c", cmd },
+    }) catch return false;
+    defer alloc.free(res.stdout);
+    defer alloc.free(res.stderr);
+    return res.term.success() and res.stdout.len > 0;
+}
+
+fn runTool(io: std.Io, argv: []const []const u8) !std.process.RunResult {
+    return std.process.run(alloc, io, .{ .argv = argv });
+}
+
+test "ogg interop: external tools read zopus files" {
+    var io_t = std.Io.Threaded.init(alloc, .{});
+    defer std.Io.Threaded.deinit(&io_t);
+    const io = std.Io.Threaded.io(&io_t);
+    const cwd = std.Io.Dir.cwd();
+    const tmp = "zopus_ogg_interop_tmp";
+    cwd.createDir(io, tmp, .default_dir) catch |err| switch (err) {
+        error.PathAlreadyExists => {},
+        else => return err,
+    };
+    defer cwd.deleteTree(io, tmp) catch {};
+
+    var file = try makeFile(48_000, 1, 48_000, 1000);
+    defer file.deinit(alloc);
+    const in_path = try std.Io.Dir.path.join(alloc, &.{ tmp, "in.opus" });
+    defer alloc.free(in_path);
+    {
+        var f = try cwd.createFile(io, in_path, .{});
+        defer f.close(io);
+        try f.writeStreamingAll(io, file.items);
+    }
+
+    if (haveTool(io, "opusinfo")) {
+        const res = try runTool(io, &.{ "opusinfo", in_path });
+        defer alloc.free(res.stdout);
+        defer alloc.free(res.stderr);
+        try std.testing.expect(res.term.success());
+        try std.testing.expect(std.mem.indexOf(u8, res.stdout, "Opus") != null);
+        try std.testing.expect(std.mem.indexOf(u8, res.stdout, "Duration: 00:00:01") != null);
+    }
+    if (haveTool(io, "opusdec")) {
+        const out_path = try std.Io.Dir.path.join(alloc, &.{ tmp, "out.wav" });
+        defer alloc.free(out_path);
+        const res = try runTool(io, &.{ "opusdec", in_path, out_path });
+        defer alloc.free(res.stdout);
+        defer alloc.free(res.stderr);
+        try std.testing.expect(res.term.success());
+        const wav = try cwd.readFileAlloc(io, out_path, alloc, .unlimited);
+        defer alloc.free(wav);
+        try std.testing.expect(wav.len > 44);
+    }
+    if (haveTool(io, "ffmpeg")) {
+        const res = try runTool(io, &.{ "ffmpeg", "-v", "error", "-y", "-i", in_path, "-f", "null", "-" });
+        defer alloc.free(res.stdout);
+        defer alloc.free(res.stderr);
+        try std.testing.expect(res.term.success());
+    }
+}
+
+test "ogg interop: opusenc files are readable" {
+    var io_t = std.Io.Threaded.init(alloc, .{});
+    defer std.Io.Threaded.deinit(&io_t);
+    const io = std.Io.Threaded.io(&io_t);
+    const cwd = std.Io.Dir.cwd();
+    if (!haveTool(io, "opusenc")) return;
+    const tmp = "zopus_ogg_interop_tmp";
+    cwd.createDir(io, tmp, .default_dir) catch |err| switch (err) {
+        error.PathAlreadyExists => {},
+        else => return err,
+    };
+    defer cwd.deleteTree(io, tmp) catch {};
+
+    // One second of 440 Hz sine, 16-bit mono 48 kHz WAV.
+    var wav = std.ArrayList(u8).empty;
+    defer wav.deinit(alloc);
+    try wav.appendSlice(alloc, "RIFF");
+    try wav.appendSlice(alloc, std.mem.asBytes(&std.mem.nativeToLittle(u32, 36 + 48_000 * 2)));
+    try wav.appendSlice(alloc, "WAVEfmt ");
+    try wav.appendSlice(alloc, std.mem.asBytes(&std.mem.nativeToLittle(u32, 16)));
+    try wav.appendSlice(alloc, std.mem.asBytes(&std.mem.nativeToLittle(u16, 1)));
+    try wav.appendSlice(alloc, std.mem.asBytes(&std.mem.nativeToLittle(u16, 1)));
+    try wav.appendSlice(alloc, std.mem.asBytes(&std.mem.nativeToLittle(u32, 48_000)));
+    try wav.appendSlice(alloc, std.mem.asBytes(&std.mem.nativeToLittle(u32, 48_000 * 2)));
+    try wav.appendSlice(alloc, std.mem.asBytes(&std.mem.nativeToLittle(u16, 2)));
+    try wav.appendSlice(alloc, std.mem.asBytes(&std.mem.nativeToLittle(u16, 16)));
+    try wav.appendSlice(alloc, "data");
+    try wav.appendSlice(alloc, std.mem.asBytes(&std.mem.nativeToLittle(u32, 48_000 * 2)));
+    var i: usize = 0;
+    while (i < 48_000) : (i += 1) {
+        const v: i16 = @intCast(@as(i32, @intFromFloat(@round(0.3 * 32767.0 * @sin(2.0 * std.math.pi * 440.0 * @as(f64, @floatFromInt(i)) / 48_000.0)))));
+        try wav.appendSlice(alloc, std.mem.asBytes(&std.mem.nativeToLittle(i16, v)));
+    }
+    const wav_path = try std.Io.Dir.path.join(alloc, &.{ tmp, "in.wav" });
+    defer alloc.free(wav_path);
+    {
+        var f = try cwd.createFile(io, wav_path, .{});
+        defer f.close(io);
+        try f.writeStreamingAll(io, wav.items);
+    }
+    const opus_path = try std.Io.Dir.path.join(alloc, &.{ tmp, "foreign.opus" });
+    defer alloc.free(opus_path);
+    const res = try runTool(io, &.{ "opusenc", wav_path, opus_path });
+    defer alloc.free(res.stdout);
+    defer alloc.free(res.stderr);
+    try std.testing.expect(res.term.success());
+
+    const data = try cwd.readFileAlloc(io, opus_path, alloc, .unlimited);
+    defer alloc.free(data);
+    const decoded = try readAll(data);
+    defer alloc.free(decoded);
+    try std.testing.expectEqual(@as(usize, 48_000), decoded.len);
 }

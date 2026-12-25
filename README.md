@@ -158,7 +158,9 @@ no libogg types appear in the public API.
 Files are read through a small `ogg.Source` interface (a byte size
 plus a positional read); `ogg.FileSource` and `ogg.SliceSource` are
 ready-made implementations, and custom sources only need to implement
-the interface.
+the interface. Chained files (several Opus streams concatenated) are
+read up to the end of the first stream only; later streams are
+ignored.
 
 ## Versions and hashes
 

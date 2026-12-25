@@ -6,6 +6,10 @@
 //! framing/CRC work is done by the vendored libogg 1.3.6
 //! (`third_party/ogg`, framing.c only), behind the `ogg_c` binding.
 //! No libogg types appear in this module's public API.
+//!
+//! Chained files (several Opus streams concatenated) are read up to
+//! the end of the first stream only: at the first EOS page, reading
+//! stops and later streams are ignored.
 
 pub const Writer = @import("ogg_writer.zig").Writer;
 pub const WriterError = @import("ogg_writer.zig").WriteError;

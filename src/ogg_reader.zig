@@ -303,7 +303,10 @@ pub const PacketReader = struct {
         var pkt: c.ogg_packet = undefined;
         while (c.ogg_stream_packetout(&self.stream, &pkt) == 1) {
             if (self.collectOne(&pkt)) |raw| {
-                try packets.append(self.alloc, raw);
+                packets.append(self.alloc, raw) catch |err| {
+                    self.alloc.free(raw.data);
+                    return err;
+                };
             }
         }
         // packetout == -1 means a hole: the next page's granule
@@ -325,10 +328,23 @@ pub const PacketReader = struct {
     fn resolveAudio(self: *PacketReader, new_packets: []const RawPacket, granule: i64, eos: bool) Error!void {
         var all: std.ArrayList(RawPacket) = .empty;
         defer all.deinit(self.alloc);
+        // RawPacket data is owned here: on any error before the
+        // packets reach the queue (or `unresolved`), free it.
+        var handed_off = false;
+        defer if (!handed_off) {
+            for (all.items) |r| self.alloc.free(r.data);
+        };
         try all.appendSlice(self.alloc, self.unresolved.items);
         self.unresolved.clearRetainingCapacity();
+        // If copying `new_packets` fails, they are still owned by
+        // the caller list: free them here instead of in `all`.
+        var new_consumed = false;
+        defer if (!new_consumed and !handed_off) {
+            for (new_packets) |r| self.alloc.free(r.data);
+        };
         try all.appendSlice(self.alloc, new_packets);
-        if (all.items.len == 0) return;
+        new_consumed = true;
+        if (all.items.len == 0) return; // nothing owned
 
         var starts: std.ArrayList(i64) = .empty;
         defer starts.deinit(self.alloc);
@@ -336,6 +352,7 @@ pub const PacketReader = struct {
         if (granule < 0) {
             // No packet ends on this page: hold until a real granule.
             try self.unresolved.appendSlice(self.alloc, all.items);
+            handed_off = true; // ownership moved to `unresolved`
             return;
         }
 
@@ -358,6 +375,7 @@ pub const PacketReader = struct {
             const end_untrimmed = base + @as(i64, @intCast(total));
             if (end_untrimmed > granule) trim = @intCast(end_untrimmed - granule);
             if (trim > all.items[all.items.len - 1].samples) trim = all.items[all.items.len - 1].samples;
+            handed_off = true; // pushResolved owns the data now
             try self.pushResolved(all.items, starts.items, lost_before, trim);
             self.next_start_granule = granule;
             self.seen_eos = true;
@@ -377,22 +395,30 @@ pub const PacketReader = struct {
         if (self.next_start_granule) |prev| {
             if (starts.items[0] > prev) lost_before = @intCast(starts.items[0] - prev);
         }
+        handed_off = true; // pushResolved owns the data now
         try self.pushResolved(all.items, starts.items, lost_before, 0);
         self.next_start_granule = granule;
     }
 
     fn pushResolved(self: *PacketReader, raws: []RawPacket, starts: []i64, lost_before: u64, trim: u32) Error!void {
         const origin = self.origin_granule.?;
+        var built: std.ArrayList(Packet) = .empty;
+        errdefer {
+            for (built.items) |pkt| self.alloc.free(pkt.data);
+            for (raws[built.items.len..]) |r| self.alloc.free(r.data);
+            built.deinit(self.alloc);
+        }
         for (raws, starts, 0..) |raw, start_granule, i| {
-            const pkt: Packet = .{
+            try built.append(self.alloc, .{
                 .data = raw.data,
                 .start = start_granule - origin - @as(i64, self.head.pre_skip),
                 .samples = raw.samples,
                 .trim_end = if (i == raws.len - 1) trim else 0,
                 .lost_before = if (i == 0) lost_before else 0,
-            };
-            try self.audio_queue.append(self.alloc, pkt);
+            });
         }
+        try self.audio_queue.appendSlice(self.alloc, built.items);
+        built.deinit(self.alloc); // ownership moved to the queue
     }
 
     fn parseHead(self: *PacketReader, data: []const u8) Error!void {

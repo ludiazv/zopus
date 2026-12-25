@@ -265,11 +265,14 @@ pub fn next(self: *PacketReader) Error!?Packet; // null = end
   end of the file by walking backwards in chunks over page headers,
   **matching the stream's serial** (see §2, decision 9). `null` if no
   page with a granule is found.
-- `seek(sample: u64)` — exact, in 48 kHz samples. Bisect over page
-  offsets using raw page headers, jump to a page at least 80 ms
-  (3840 samples) before the target, reset the decoder, decode and
-  discard up to the target. Sample `n` after a seek must be at the
-  same position as sample `n` when reading from the start.
+- `seek(sample: u64)` — exact, in 48 kHz samples. Walk a cached
+  page index (built once by probing raw page headers) to a page at
+  least 80 ms (3840 samples) before the target, reset the decoder,
+  decode and discard up to the target. Sample `n` after a seek must
+  be at the same position as sample `n` when reading from the start.
+  (Deviation from the original bisection sketch: the linear walk
+  over the cached index is simpler, and the index build is once per
+  Reader.)
 - Chained files: stop at the end of the first stream (documented).
 
 ### 4.6 Tests for Stage 2
