@@ -604,8 +604,9 @@ test "ogg: Writer survives allocation failures" {
     const pkt = try alloc.dupe(u8, pkt_enc);
     defer alloc.free(pkt);
 
+    var succeeded = false;
     var fail_at: usize = 0;
-    while (fail_at <= 64) : (fail_at += 1) {
+    while (fail_at <= 64 and !succeeded) : (fail_at += 1) {
         var fa = std.testing.FailingAllocator.init(alloc, .{ .fail_index = fail_at });
         const fa_alloc = fa.allocator();
         var aw = std.Io.Writer.Allocating.initCapacity(fa_alloc, 4096) catch {
@@ -640,16 +641,17 @@ test "ogg: Writer survives allocation failures" {
             try std.testing.expectEqual(error.OutOfMemory, err);
             continue;
         };
-        break; // fully succeeded with this fail_index
+        succeeded = true; // fully succeeded with this fail_index
     }
-    try std.testing.expect(fail_at <= 64);
+    try std.testing.expect(succeeded);
 }
 
 test "ogg: Reader survives allocation failures" {
     var file = try makeFile(48_000, 1, 4800, 1000);
     defer file.deinit(alloc);
+    var succeeded = false;
     var fail_at: usize = 0;
-    while (fail_at <= 64) : (fail_at += 1) {
+    while (fail_at <= 64 and !succeeded) : (fail_at += 1) {
         var fa = std.testing.FailingAllocator.init(alloc, .{ .fail_index = fail_at });
         const fa_alloc = fa.allocator();
         var src = ogg.SliceSource.init(file.items);
@@ -668,10 +670,10 @@ test "ogg: Reader survives allocation failures" {
             if (n == 0) break;
             total += n;
         }
-        if (total == 4800) break; // fully read with this fail_index
+        if (total == 4800) succeeded = true; // fully read with this fail_index
         // A mid-read OutOfMemory just retries with the next fail_index.
     }
-    try std.testing.expect(fail_at <= 64);
+    try std.testing.expect(succeeded);
 }
 
 // ---------------------------------------------------------------------
@@ -743,20 +745,8 @@ test "ogg interop: external tools read zopus files" {
     }
 }
 
-test "ogg interop: opusenc files are readable" {
-    var io_t = std.Io.Threaded.init(alloc, .{});
-    defer std.Io.Threaded.deinit(&io_t);
-    const io = std.Io.Threaded.io(&io_t);
-    const cwd = std.Io.Dir.cwd();
-    if (!haveTool(io, "opusenc")) return;
-    const tmp = "zopus_ogg_interop_tmp";
-    cwd.createDir(io, tmp, .default_dir) catch |err| switch (err) {
-        error.PathAlreadyExists => {},
-        else => return err,
-    };
-    defer cwd.deleteTree(io, tmp) catch {};
-
-    // One second of 440 Hz sine, 16-bit mono 48 kHz WAV.
+// One second of 440 Hz sine, 16-bit mono 48 kHz WAV.
+fn writeSineWav(io: std.Io, cwd: std.Io.Dir, path: []const u8) !void {
     var wav = std.ArrayList(u8).empty;
     defer wav.deinit(alloc);
     try wav.appendSlice(alloc, "RIFF");
@@ -776,19 +766,66 @@ test "ogg interop: opusenc files are readable" {
         const v: i16 = @intCast(@as(i32, @intFromFloat(@round(0.3 * 32767.0 * @sin(2.0 * std.math.pi * 440.0 * @as(f64, @floatFromInt(i)) / 48_000.0)))));
         try wav.appendSlice(alloc, std.mem.asBytes(&std.mem.nativeToLittle(i16, v)));
     }
-    const wav_path = try std.Io.Dir.path.join(alloc, &.{ tmp, "in.wav" });
-    defer alloc.free(wav_path);
     {
-        var f = try cwd.createFile(io, wav_path, .{});
+        var f = try cwd.createFile(io, path, .{});
         defer f.close(io);
         try f.writeStreamingAll(io, wav.items);
     }
+}
+
+test "ogg interop: opusenc files are readable" {
+    var io_t = std.Io.Threaded.init(alloc, .{});
+    defer std.Io.Threaded.deinit(&io_t);
+    const io = std.Io.Threaded.io(&io_t);
+    const cwd = std.Io.Dir.cwd();
+    if (!haveTool(io, "opusenc")) return;
+    const tmp = "zopus_ogg_interop_tmp";
+    cwd.createDir(io, tmp, .default_dir) catch |err| switch (err) {
+        error.PathAlreadyExists => {},
+        else => return err,
+    };
+    defer cwd.deleteTree(io, tmp) catch {};
+
+    const wav_path = try std.Io.Dir.path.join(alloc, &.{ tmp, "in.wav" });
+    defer alloc.free(wav_path);
+    try writeSineWav(io, cwd, wav_path);
     const opus_path = try std.Io.Dir.path.join(alloc, &.{ tmp, "foreign.opus" });
     defer alloc.free(opus_path);
     const res = try runTool(io, &.{ "opusenc", wav_path, opus_path });
     defer alloc.free(res.stdout);
     defer alloc.free(res.stderr);
     try std.testing.expect(res.term.success());
+
+    const data = try cwd.readFileAlloc(io, opus_path, alloc, .unlimited);
+    defer alloc.free(data);
+    const decoded = try readAll(data);
+    defer alloc.free(decoded);
+    try std.testing.expectEqual(@as(usize, 48_000), decoded.len);
+}
+
+test "ogg interop: ffmpeg-generated files are readable" {
+    var io_t = std.Io.Threaded.init(alloc, .{});
+    defer std.Io.Threaded.deinit(&io_t);
+    const io = std.Io.Threaded.io(&io_t);
+    const cwd = std.Io.Dir.cwd();
+    if (!haveTool(io, "ffmpeg")) return;
+    const tmp = "zopus_ogg_interop_tmp";
+    cwd.createDir(io, tmp, .default_dir) catch |err| switch (err) {
+        error.PathAlreadyExists => {},
+        else => return err,
+    };
+    defer cwd.deleteTree(io, tmp) catch {};
+
+    const wav_path = try std.Io.Dir.path.join(alloc, &.{ tmp, "in.wav" });
+    defer alloc.free(wav_path);
+    try writeSineWav(io, cwd, wav_path);
+    const opus_path = try std.Io.Dir.path.join(alloc, &.{ tmp, "ffmpeg.opus" });
+    defer alloc.free(opus_path);
+    const res = try runTool(io, &.{ "ffmpeg", "-v", "error", "-y", "-c:a", "libopus", "-i", wav_path, opus_path });
+    defer alloc.free(res.stdout);
+    defer alloc.free(res.stderr);
+    // ffmpeg without a libopus encoder cannot generate; skip then.
+    if (!res.term.success()) return;
 
     const data = try cwd.readFileAlloc(io, opus_path, alloc, .unlimited);
     defer alloc.free(data);
