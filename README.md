@@ -85,8 +85,11 @@ Things to know about the API:
 
 - **Sample rates:** 8/12/16/24/48 kHz. 96 kHz returns `BadArg` — the
   1.6.1 QEXT extension is not enabled in this build.
-- **Frame size:** 10/20/40/60/100/120 ms of samples per channel at the
-  rate. 960 samples per channel at 48 kHz (20 ms) is the usual choice.
+- **Frame size:** 2.5/5/10/20/40/60/80/100/120 ms of samples per
+  channel, scaled by the sample rate (`rate × ms / 1000`; use
+  `FrameDuration.frameSamples`). 960 samples per channel at 48 kHz
+  (20 ms) is the usual choice. `encodeFloat`/`decodeFloat` mirror the
+  `i16` paths for interleaved `f32`.
 - **Errors** map 1:1 from the libopus codes: `BadArg`,
   `BufferTooSmall`, `InternalError`, `InvalidPacket`, `Unimplemented`,
   `InvalidState`, `AllocFail`. Unknown negative codes fall back to
@@ -244,13 +247,16 @@ Per-variant hashes are printed by `zig build cross-check` (T3).
   selection, T1 DRED-disabled runtime check, T2 round trip (both
   channels), T4 invalid input (bad sample rate, bad channel count,
   disallowed frame size, undersized decode buffer, non-multiple-of-
-  channels pcm, corrupt packet, empty-packet PLC), T6 determinism, T9
-  version-pinned round trip (golden hashes, default host configuration),
-  T10 96 kHz rejected while QEXT is off (encoder and decoder), T11
-  QEXT/OSCE-BWE CTLs return `OPUS_UNIMPLEMENTED`, and the 1-byte-out
-  truncation pin — 17 tests.
+  channels pcm, corrupt packet, empty packet → `BadArg`), T6
+  determinism, T9 version-pinned round trip (golden hashes, default
+  host configuration), T10 96 kHz rejected while QEXT is off (encoder
+  and decoder), T11 QEXT/OSCE-BWE CTLs return `OPUS_UNIMPLEMENTED`,
+  the 1-byte-out truncation pin, and the Stage-1 codec tests (all
+  durations at all rates in `i16` and `f32`, mid-stream CTL changes,
+  DTX collapse, `reset` preserving settings, `preSkip48k` /
+  `trailingSilence`) — 24 tests.
 - `zig build cross-check` builds all five x86 variants (baseline, v2,
-  v3, v4, reference), runs the full 17-test suite per variant, plus a
+  v3, v4, reference), runs the full 24-test suite per variant, plus a
   runner that performs T1 artifact checks (nm required/forbidden
   symbols, `ldd` static linkage), T3 (C example vs Zig hashes, printed
   per variant), T3-ext (external `zig cc` consumer per variant), T7

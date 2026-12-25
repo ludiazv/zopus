@@ -4,8 +4,8 @@
 //! - T2: encode/decode round trip of the canonical signal.
 //! - T4: invalid input returns errors without crashing (bad sample rate,
 //!       bad channel count, disallowed frame size, undersized decode
-//!       buffer, non-multiple-of-channels pcm, corrupt packet, and the
-//!       empty-packet PLC path).
+//!       buffer, non-multiple-of-channels pcm, corrupt packet, and
+//!       empty packet → BadArg).
 //! - T6: determinism of encode and decode.
 //! - T9: version-pinned round trip through a packet file (golden hashes;
 //!       golden assertions run only in the default host configuration).
@@ -306,19 +306,25 @@ test "T4: corrupt packet" {
     unreachable;
 }
 
-test "T4: empty packet triggers PLC" {
+test "T4: empty packet is BadArg, conceal is explicit" {
     var gpa = std.heap.DebugAllocator(.{}){};
     defer std.debug.assert(gpa.deinit() == .ok);
     var dec = try opus.Decoder.init(48_000, 2);
     defer dec.deinit();
 
-    // An empty packet triggers packet loss concealment: the decoder
-    // produces the default frame size (960 samples at 48 kHz) with no
-    // error (spec §9).
+    // An empty packet is no longer silently packet-loss concealment:
+    // it is a caller error. Loss is signalled only via conceal().
     const pcm = try gpa.allocator().alloc(i16, signal.FRAME_SAMPLES * 2);
     defer gpa.allocator().free(pcm);
-    const n = try dec.decode(&[_]u8{}, pcm);
+    try std.testing.expectError(opus.Error.BadArg, dec.decode(&[_]u8{}, pcm));
+    // conceal() writes a full 20 ms frame for a lost packet.
+    const n = try dec.conceal(pcm);
     try std.testing.expectEqual(@as(usize, signal.FRAME_SAMPLES), n);
+    // 100 samples is not a multiple of 2.5 ms (120 at 48 kHz): PLC
+    // requires the 2.5 ms multiple, so the wrapper rejects it.
+    const bad = try gpa.allocator().alloc(i16, 100 * 2);
+    defer gpa.allocator().free(bad);
+    try std.testing.expectError(opus.Error.BadArg, dec.conceal(bad));
 }
 
 // ---------------------------------------------------------------------------
@@ -549,4 +555,257 @@ test "M6.5b: 1-byte out buffer yields a 1-byte packet" {
     var out: [1]u8 = undefined;
     const packet = try enc.encode(pcm, &out);
     try std.testing.expectEqual(@as(usize, 1), packet.len);
+}
+
+// ---------------------------------------------------------------------------
+// Stage 1: per-rate frame sizes, f32, CTLs, packetSamples, reset.
+// ---------------------------------------------------------------------------
+
+const durations = [_]opus.FrameDuration{ .ms2_5, .ms5, .ms10, .ms20, .ms40, .ms60, .ms80, .ms100, .ms120 };
+
+fn fillSineI16(alloc: std.mem.Allocator, rate: u32, channels: u8, frame_samples: usize) ![]i16 {
+    const pcm = try alloc.alloc(i16, frame_samples * channels);
+    const inc = 2.0 * std.math.pi * 440.0 / @as(f64, @floatFromInt(rate));
+    for (0..frame_samples) |i| {
+        const v = @as(i16, @intCast(@as(i32, @intFromFloat(@round(0.3 * 32767.0 * @sin(inc * @as(f64, @floatFromInt(i))))))));
+        for (0..channels) |ch| pcm[i * channels + ch] = v;
+    }
+    return pcm;
+}
+
+fn fillSineF32(alloc: std.mem.Allocator, rate: u32, channels: u8, frame_samples: usize) ![]f32 {
+    const pcm = try alloc.alloc(f32, frame_samples * channels);
+    const inc = 2.0 * std.math.pi * 440.0 / @as(f64, @floatFromInt(rate));
+    for (0..frame_samples) |i| {
+        const v: f32 = @floatCast(0.3 * @sin(inc * @as(f64, @floatFromInt(i))));
+        for (0..channels) |ch| pcm[i * channels + ch] = v;
+    }
+    return pcm;
+}
+
+test "stage1: 20 ms round trip at all rates, mono/stereo, i16 and f32" {
+    var gpa = std.heap.DebugAllocator(.{}){};
+    defer std.debug.assert(gpa.deinit() == .ok);
+    const alloc = gpa.allocator();
+    const out_buf = try alloc.alloc(u8, opus.max_packet_bytes);
+    defer alloc.free(out_buf);
+    for (opus.SampleRates) |rate| {
+        for ([_]u8{ 1, 2 }) |channels| {
+            const frame = rate / 50; // 20 ms
+            var enc = try opus.Encoder.init(rate, channels, .audio);
+            defer enc.deinit();
+            var dec = try opus.Decoder.init(rate, channels);
+            defer dec.deinit();
+
+            // i16
+            const pin = try fillSineI16(alloc, rate, channels, frame);
+            defer alloc.free(pin);
+            const pkt = try enc.encode(pin, out_buf);
+            try std.testing.expectEqual(@as(u32, @intCast(frame)), try opus.packetSamples(pkt, rate));
+            const pout = try alloc.alloc(i16, frame * channels);
+            defer alloc.free(pout);
+            try std.testing.expectEqual(frame, try dec.decode(pkt, pout));
+
+            // f32
+            const pfin = try fillSineF32(alloc, rate, channels, frame);
+            defer alloc.free(pfin);
+            const pktf = try enc.encodeFloat(pfin, out_buf);
+            const pfout = try alloc.alloc(f32, frame * channels);
+            defer alloc.free(pfout);
+            try std.testing.expectEqual(frame, try dec.decodeFloat(pktf, pfout));
+            try std.testing.expect(std.math.isFinite(pfout[0]));
+        }
+    }
+}
+
+test "stage1: all durations at all rates round trip and report their length" {
+    var gpa = std.heap.DebugAllocator(.{}){};
+    defer std.debug.assert(gpa.deinit() == .ok);
+    const alloc = gpa.allocator();
+    const out_buf = try alloc.alloc(u8, opus.max_packet_bytes);
+    defer alloc.free(out_buf);
+    for (opus.SampleRates) |rate| {
+        for (durations) |dur| {
+            const frame = dur.frameSamples(rate).?;
+            var enc = try opus.Encoder.init(rate, 2, .audio);
+            defer enc.deinit();
+            var dec = try opus.Decoder.init(rate, 2);
+            defer dec.deinit();
+            const pin = try fillSineI16(alloc, rate, 2, frame);
+            defer alloc.free(pin);
+            const pkt = try enc.encode(pin, out_buf);
+            try std.testing.expectEqual(@as(u32, @intCast(frame)), try opus.packetSamples(pkt, rate));
+            // 48 kHz view of the same packet must scale by 48000/rate.
+            try std.testing.expectEqual(@as(u32, @intCast(frame * (48_000 / rate))), try opus.packetSamples(pkt, 48_000));
+            const pout = try alloc.alloc(i16, frame * 2);
+            defer alloc.free(pout);
+            try std.testing.expectEqual(frame, try dec.decode(pkt, pout));
+        }
+    }
+    // Unsupported rate and a non-duration frame size are rejected.
+    try std.testing.expect(opus.FrameDuration.ms20.frameSamples(44_100) == null);
+    var enc = try opus.Encoder.init(16_000, 1, .audio);
+    defer enc.deinit();
+    const bad = try alloc.alloc(i16, 959);
+    defer alloc.free(bad);
+    @memset(bad, 0);
+    const res = enc.encode(bad, out_buf) catch |err| {
+        try std.testing.expect(err == opus.Error.BadArg);
+        return;
+    };
+    _ = res;
+    unreachable;
+}
+
+test "stage1: setters work between frames" {
+    var gpa = std.heap.DebugAllocator(.{}){};
+    defer std.debug.assert(gpa.deinit() == .ok);
+    const alloc = gpa.allocator();
+    var enc = try opus.Encoder.init(16_000, 1, .voip);
+    defer enc.deinit();
+    const out_buf = try alloc.alloc(u8, opus.max_packet_bytes);
+    defer alloc.free(out_buf);
+    const frame = try fillSineI16(alloc, 16_000, 1, 320);
+    defer alloc.free(frame);
+    _ = try enc.encode(frame, out_buf);
+
+    try enc.setBitrate(24_000);
+    try enc.setComplexity(4);
+    try enc.setDtx(true);
+    try enc.setVbr(true);
+    try enc.setVbrConstraint(true);
+    _ = try enc.encode(frame, out_buf);
+
+    try std.testing.expectEqual(@as(i32, 4), try enc.getComplexity());
+    try std.testing.expect(try enc.getDtx());
+    try std.testing.expect(try enc.getVbr());
+    try std.testing.expect(try enc.getVbrConstraint());
+
+    try enc.setComplexity(10);
+    try enc.setDtx(false);
+    try enc.setVbr(false);
+    try std.testing.expectEqual(@as(i32, 10), try enc.getComplexity());
+    try std.testing.expect(!(try enc.getDtx()));
+    try std.testing.expect(!(try enc.getVbr()));
+    _ = try enc.encode(frame, out_buf);
+
+    const bad = enc.setComplexity(11) catch |err| {
+        try std.testing.expect(err == opus.Error.BadArg);
+        return;
+    };
+    _ = bad;
+    unreachable;
+}
+
+test "stage1: DTX silence collapses to 1-2 byte packets" {
+    var gpa = std.heap.DebugAllocator(.{}){};
+    defer std.debug.assert(gpa.deinit() == .ok);
+    const alloc = gpa.allocator();
+    var enc = try opus.Encoder.init(16_000, 1, .voip);
+    defer enc.deinit();
+    try enc.setBitrate(24_000);
+    try enc.setComplexity(10);
+    try enc.setDtx(true);
+    const out_buf = try alloc.alloc(u8, opus.max_packet_bytes);
+    defer alloc.free(out_buf);
+    const silence = try alloc.alloc(i16, 320);
+    defer alloc.free(silence);
+    @memset(silence, 0);
+    var min_len: usize = opus.max_packet_bytes;
+    var tiny: [2]u8 = undefined;
+    var tiny_len: usize = 0;
+    for (0..60) |_| {
+        const pkt = try enc.encode(silence, out_buf);
+        min_len = @min(min_len, pkt.len);
+        if (pkt.len <= 2 and tiny_len == 0) {
+            @memcpy(tiny[0..pkt.len], pkt);
+            tiny_len = pkt.len;
+        }
+    }
+    try std.testing.expect(tiny_len > 0 and tiny_len <= 2);
+    try std.testing.expectEqual(min_len, tiny_len);
+    // A DTX (tiny) packet is still an ordinary packet: 20 ms long
+    // and decodable.
+    var dec = try opus.Decoder.init(16_000, 1);
+    defer dec.deinit();
+    try std.testing.expectEqual(@as(u32, 320), try opus.packetSamples(tiny[0..tiny_len], 16_000));
+    const pout = try alloc.alloc(i16, 320);
+    defer alloc.free(pout);
+    try std.testing.expectEqual(@as(usize, 320), try dec.decode(tiny[0..tiny_len], pout));
+}
+
+test "stage1: reset keeps bitrate, complexity and DTX" {
+    var gpa = std.heap.DebugAllocator(.{}){};
+    defer std.debug.assert(gpa.deinit() == .ok);
+    const alloc = gpa.allocator();
+    var enc = try opus.Encoder.init(48_000, 1, .voip);
+    defer enc.deinit();
+    try enc.setBitrate(32_000);
+    try enc.setComplexity(3);
+    try enc.setDtx(true);
+    const out_buf = try alloc.alloc(u8, opus.max_packet_bytes);
+    defer alloc.free(out_buf);
+    const frame = try fillSineI16(alloc, 48_000, 1, 960);
+    defer alloc.free(frame);
+    _ = try enc.encode(frame, out_buf);
+    try enc.reset();
+    try std.testing.expectEqual(@as(i32, 3), try enc.getComplexity());
+    try std.testing.expect(try enc.getDtx());
+    _ = try enc.encode(frame, out_buf);
+
+    var dec = try opus.Decoder.init(48_000, 1);
+    defer dec.deinit();
+    const pout = try alloc.alloc(i16, 960);
+    defer alloc.free(pout);
+    try dec.reset();
+    try std.testing.expectEqual(@as(usize, 960), try dec.conceal(pout));
+    try dec.setGain(256);
+    try std.testing.expectEqual(@as(i16, 256), try dec.getGain());
+}
+
+test "stage1: preSkip48k scales lookahead, trailingSilence flushes" {
+    var gpa = std.heap.DebugAllocator(.{}){};
+    defer std.debug.assert(gpa.deinit() == .ok);
+    var enc16 = try opus.Encoder.init(16_000, 1, .audio);
+    defer enc16.deinit();
+    const la16 = try enc16.getLookahead();
+    try std.testing.expectEqual(@as(u32, @intCast(la16 * 3)), try enc16.preSkip48k());
+    var enc48 = try opus.Encoder.init(48_000, 1, .audio);
+    defer enc48.deinit();
+    try std.testing.expectEqual(@as(u32, @intCast(try enc48.getLookahead())), try enc48.preSkip48k());
+    // Empty input: one full frame of silence pushes the lookahead out.
+    try std.testing.expectEqual(@as(usize, 960), try enc48.trailingSilence(960, 0));
+    // Input exactly on a frame boundary still needs one full extra
+    // frame to push the lookahead out.
+    try std.testing.expectEqual(@as(usize, 960), try enc48.trailingSilence(960, 960));
+    // Any input: input + silence must land on a whole frame, and the
+    // silence must be less than one extra frame beyond the input.
+    const input: usize = 1000;
+    const sil = try enc48.trailingSilence(960, input);
+    try std.testing.expectEqual(@as(usize, 0), (input + sil) % 960);
+    try std.testing.expect(sil < 960 + @as(usize, @intCast(try enc48.getLookahead())));
+    const bad = enc48.trailingSilence(959, input) catch |err| {
+        try std.testing.expect(err == opus.Error.BadArg);
+        return;
+    };
+    _ = bad;
+    unreachable;
+}
+
+test "stage1: conceal f32, version string, packetSamples errors" {
+    var gpa = std.heap.DebugAllocator(.{}){};
+    defer std.debug.assert(gpa.deinit() == .ok);
+    const alloc = gpa.allocator();
+    var dec = try opus.Decoder.init(48_000, 2);
+    defer dec.deinit();
+    const pcm = try alloc.alloc(f32, 960 * 2);
+    defer alloc.free(pcm);
+    try std.testing.expectEqual(@as(usize, 960), try dec.concealFloat(pcm));
+    try std.testing.expect(std.mem.indexOf(u8, opus.versionString(), "1.6.1") != null);
+    const bad = opus.packetSamples(&[_]u8{}, 48_000) catch |err| {
+        try std.testing.expect(err == opus.Error.BadArg);
+        return;
+    };
+    _ = bad;
+    unreachable;
 }
