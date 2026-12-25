@@ -109,6 +109,7 @@ pub const Packet = struct {
 const SYNC_BUFFER: usize = 8192;
 const MAX_HEADER_PAGE: usize = 1 << 20; // skip oversized header pages (cover art)
 const MAX_PACKET: usize = opus.max_packet_bytes;
+const MAX_GRANULE: i64 = std.math.maxInt(i64) / 4; // leaves room for the position arithmetic
 
 const RawPacket = struct {
     data: []u8, // owned
@@ -143,8 +144,8 @@ pub const PacketReader = struct {
         var self: PacketReader = .{
             .alloc = alloc,
             .source = source,
-            .sync = undefined,
-            .stream = undefined,
+            .sync = std.mem.zeroes(c.ogg_sync_state),
+            .stream = std.mem.zeroes(c.ogg_stream_state),
         };
         errdefer self.deinitPartial();
         if (c.ogg_sync_init(&self.sync) != 0) return Error.OutOfMemory;
@@ -191,7 +192,7 @@ pub const PacketReader = struct {
                         // Audio already on this page (non-standard
                         // layout): treat it as an audio packet.
                         if (self.first_audio_offset == null) self.first_audio_offset = self.last_page_offset;
-                        if (self.collectOne(&pkt)) |raw| {
+                        if (try self.collectOne(&pkt)) |raw| {
                             try self.resolveAudio(&.{raw}, c.ogg_page_granulepos(&page), c.ogg_page_eos(&page) != 0);
                         }
                         done_page = true;
@@ -205,6 +206,9 @@ pub const PacketReader = struct {
     }
 
     fn deinitPartial(self: *PacketReader) void {
+        // Both are safe on a zeroed state.
+        _ = c.ogg_stream_clear(&self.stream);
+        _ = c.ogg_sync_clear(&self.sync);
         for (self.audio_queue.items) |p| self.alloc.free(p.data);
         self.audio_queue.deinit(self.alloc);
         for (self.unresolved.items) |r| self.alloc.free(r.data);
@@ -215,15 +219,20 @@ pub const PacketReader = struct {
     }
 
     pub fn deinit(self: *PacketReader) void {
-        _ = c.ogg_stream_clear(&self.stream);
-        _ = c.ogg_sync_clear(&self.sync);
         self.deinitPartial();
+    }
+
+    fn clearQueue(self: *PacketReader) void {
+        for (self.audio_queue.items) |p| self.alloc.free(p.data);
+        self.audio_queue.clearRetainingCapacity();
+        self.audio_queue_front = 0;
     }
 
     /// Loads pages until the queue holds a packet, the stream ends,
     /// or an error occurs. Returns true if a packet is queued.
     fn loadPages(self: *PacketReader) Error!bool {
         while (self.audio_queue_front >= self.audio_queue.items.len) {
+            self.clearQueue(); // every packet was handed out
             if (self.seen_eos or self.eof) return false;
             var page = (try self.nextPage()) orelse {
                 self.eof = true;
@@ -258,9 +267,7 @@ pub const PacketReader = struct {
         self.offset = offset;
         self.eof = false;
         self.seen_eos = false;
-        for (self.audio_queue.items) |p| self.alloc.free(p.data);
-        self.audio_queue.clearRetainingCapacity();
-        self.audio_queue_front = 0;
+        self.clearQueue();
         for (self.unresolved.items) |r| self.alloc.free(r.data);
         self.unresolved.clearRetainingCapacity();
         self.next_start_granule = null;
@@ -272,11 +279,15 @@ pub const PacketReader = struct {
     fn nextPage(self: *PacketReader) Error!?c.ogg_page {
         while (true) {
             var og: c.ogg_page = undefined;
-            if (c.ogg_sync_pageout(&self.sync, &og) == 1) {
-                const page_len: u64 = @intCast(og.header_len + og.body_len);
+            const len = c.ogg_sync_pageseek(&self.sync, &og);
+            if (len > 0) {
                 self.last_page_offset = self.offset - self.buffered;
-                self.buffered -= page_len;
+                self.buffered -= @intCast(len);
                 return og;
+            }
+            if (len < 0) { // skipped bytes that are no page
+                self.buffered -= @intCast(-len);
+                continue;
             }
             if (self.eof) return null;
             const ptr = c.ogg_sync_buffer(&self.sync, @intCast(SYNC_BUFFER)) orelse return Error.OutOfMemory;
@@ -299,27 +310,30 @@ pub const PacketReader = struct {
 
     fn collectAndResolve(self: *PacketReader, page: c.ogg_page) Error!void {
         var packets: std.ArrayList(RawPacket) = .empty;
-        defer packets.deinit(self.alloc);
-        var pkt: c.ogg_packet = undefined;
-        while (c.ogg_stream_packetout(&self.stream, &pkt) == 1) {
-            if (self.collectOne(&pkt)) |raw| {
-                packets.append(self.alloc, raw) catch |err| {
-                    self.alloc.free(raw.data);
-                    return err;
-                };
-            }
+        var owned = true;
+        defer {
+            if (owned) for (packets.items) |raw| self.alloc.free(raw.data);
+            packets.deinit(self.alloc);
         }
-        // packetout == -1 means a hole: the next page's granule
-        // arithmetic reports it via lost_before.
+        var pkt: c.ogg_packet = undefined;
+        while (true) {
+            const status = c.ogg_stream_packetout(&self.stream, &pkt);
+            if (status == 0) break;
+            // A hole, reported once: the packets behind it follow, and the
+            // granule arithmetic reports the loss via lost_before.
+            if (status < 0) continue;
+            try packets.ensureUnusedCapacity(self.alloc, 1);
+            if (try self.collectOne(&pkt)) |raw| packets.appendAssumeCapacity(raw);
+        }
+        owned = false; // resolveAudio owns the data now, also when it fails
         try self.resolveAudio(packets.items, c.ogg_page_granulepos(&page), c.ogg_page_eos(&page) != 0);
-        packets.clearRetainingCapacity();
     }
 
-    fn collectOne(self: *PacketReader, pkt: *c.ogg_packet) ?RawPacket {
+    fn collectOne(self: *PacketReader, pkt: *c.ogg_packet) Error!?RawPacket {
         if (pkt.bytes <= 0 or pkt.bytes > MAX_PACKET) return null;
         const data = pkt.packet[0..@intCast(pkt.bytes)];
         const samples = opus.packetSamples(data, 48_000) catch return null;
-        const owned = self.alloc.dupe(u8, data) catch return null;
+        const owned = try self.alloc.dupe(u8, data);
         return .{ .data = owned, .samples = samples };
     }
 
@@ -345,6 +359,9 @@ pub const PacketReader = struct {
         try all.appendSlice(self.alloc, new_packets);
         new_consumed = true;
         if (all.items.len == 0) return; // nothing owned
+        // -1 is the only valid negative granule (no packet ends
+        // on this page); anything else is corrupt.
+        if (granule > MAX_GRANULE or granule < -1) return Error.InvalidPacket;
 
         var starts: std.ArrayList(i64) = .empty;
         defer starts.deinit(self.alloc);
@@ -364,7 +381,21 @@ pub const PacketReader = struct {
             for (all.items) |r| total += r.samples;
             // Forward from the previous page's end; on the first audio
             // page the first packet starts at decoded count 0.
-            const base: i64 = if (self.next_start_granule) |prev| prev else 0;
+            var base: i64 = self.next_start_granule orelse 0;
+            const short = granule - (base + @as(i64, @intCast(total)));
+            if (short > 0) {
+                if (self.next_start_granule == null) {
+                    // First page of the stream, or the target of a jump.
+                    base += short;
+                } else {
+                    // Packets are missing before this page. The granule is
+                    // trimmed, so the loss is rounded up to whole packets.
+                    const frame: i64 = all.items[0].samples;
+                    const lost = @divFloor(short + frame - 1, frame) * frame;
+                    lost_before = @intCast(lost);
+                    base += lost;
+                }
+            }
             var pos = base;
             for (all.items) |r| {
                 try starts.append(self.alloc, pos);
@@ -451,11 +482,12 @@ pub const PacketReader = struct {
             comments.deinit(self.alloc);
         }
         for (0..count) |_| {
-            if (pos + 4 > data.len) return;
+            if (pos + 4 > data.len) break;
             const len = readU32(data, pos);
             pos += 4;
-            if (pos + len > data.len) return;
-            try comments.append(self.alloc, try self.alloc.dupe(u8, data[pos .. pos + len]));
+            if (pos + len > data.len) break;
+            try comments.ensureUnusedCapacity(self.alloc, 1);
+            comments.appendAssumeCapacity(try self.alloc.dupe(u8, data[pos .. pos + len]));
             pos += len;
         }
         self.tags.comments = try comments.toOwnedSlice(self.alloc);
@@ -522,6 +554,7 @@ pub const Reader = struct {
         var pr = try PacketReader.init(alloc, source, .{});
         errdefer pr.deinit();
         var dec = opus.Decoder.init(48_000, pr.head.channels) catch |err| return mapOpusError(err);
+        errdefer dec.deinit();
         if (pr.head.output_gain != 0) {
             dec.setGain(pr.head.output_gain) catch |err| return mapOpusError(err);
         }
@@ -619,6 +652,9 @@ pub const Reader = struct {
     /// minus the pre-skip, searched from the end of the file.
     /// Null if no page with a granule position is found.
     pub fn duration(self: *Reader) Error!?u64 {
+        try self.pr.prime();
+        // The granule position of audible sample 0.
+        const first = (self.pr.origin_granule orelse 0) + self.pr.head.pre_skip;
         const scratch = try self.alloc.alloc(u8, 65536);
         defer self.alloc.free(scratch);
         var end: u64 = self.pr.source.size;
@@ -632,18 +668,18 @@ pub const Reader = struct {
                 filled += n;
             }
             var i = chunk_len;
-            while (i >= 27) {
+            while (i > 0) {
                 i -= 1;
                 if (std.mem.startsWith(u8, scratch[i..], "OggS")) {
                     if (try self.probePage(start + @as(u64, @intCast(i)))) |page| {
-                        if (page.serial == self.pr.serial and page.granule >= 0) {
-                            if (page.granule > self.pr.head.pre_skip) return @intCast(page.granule - self.pr.head.pre_skip);
-                            return 0;
+                        if (page.serial == self.pr.serial and page.granule >= 0 and page.granule <= MAX_GRANULE) {
+                            return @intCast(@max(0, page.granule - first));
                         }
                     }
                 }
             }
-            end = start;
+            if (start == 0) break;
+            end = start + 3; // "OggS" may lie across the border
         }
         return null;
     }
@@ -662,10 +698,11 @@ pub const Reader = struct {
             return;
         }
         const entries = try self.buildPageIndex();
-        const runup: i64 = @as(i64, self.pr.head.pre_skip) + @as(i64, @intCast(sample)) - 3840;
+        const first = (self.pr.origin_granule orelse 0) + self.pr.head.pre_skip;
+        const runup: i64 = first + @as(i64, @intCast(sample)) - 3840;
         var target: ?u64 = self.pr.first_audio_offset;
         for (entries) |entry| {
-            if (entry.granule > self.pr.head.pre_skip and entry.granule <= runup) target = entry.offset;
+            if (entry.granule > first and entry.granule <= runup) target = entry.offset;
         }
         if (target) |offset| try self.pr.jumpToOffset(offset);
     }
@@ -683,7 +720,7 @@ pub const Reader = struct {
         var offset = first;
         while (true) {
             const entry = (try self.probePage(offset)) orelse break;
-            try entries.append(self.alloc, .{ .offset = entry.offset, .granule = entry.granule });
+            if (entry.serial == self.pr.serial) try entries.append(self.alloc, .{ .offset = entry.offset, .granule = entry.granule });
             if (entry.next <= offset) break;
             offset = entry.next;
         }

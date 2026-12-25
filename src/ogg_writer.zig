@@ -216,8 +216,8 @@ pub const Writer = struct {
     /// `pre_skip + total_samples`, where `total_samples` is the input
     /// length in 48 kHz samples, without pre-skip. The end (as a
     /// decoded-sample count) must lie inside the held packet: at or
-    /// after the end of the submitted packets and strictly before
-    /// the held packet's end. Otherwise `finish` errors and nothing
+    /// after the end of the submitted packets and at or before the
+    /// held packet's end. Otherwise `finish` errors and nothing
     /// further is written. For an empty recording, encode one
     /// silence frame and call `finish(out, 0)`.
     pub fn finish(self: *Writer, out: *std.Io.Writer, total_samples: u64) WriteError!void {
@@ -225,7 +225,7 @@ pub const Writer = struct {
         if (!self.has_pending) return Error.BadArg;
         const target: u64 = @as(u64, self.pre_skip) + total_samples;
         if (target < self.submitted_samples) return Error.BadArg;
-        if (target >= self.submitted_samples + self.pending_samples) return Error.BadArg;
+        if (target > self.submitted_samples + self.pending_samples) return Error.BadArg;
 
         const granule: i64 = @as(i64, self.pre_skip) + @as(i64, @intCast(total_samples));
         try self.packetIn(self.pending[0..self.pending_len], granule, 0, 1);

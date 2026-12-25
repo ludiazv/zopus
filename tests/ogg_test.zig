@@ -833,3 +833,199 @@ test "ogg interop: ffmpeg-generated files are readable" {
     defer alloc.free(decoded);
     try std.testing.expectEqual(@as(usize, 48_000), decoded.len);
 }
+
+/// Offsets of all pages, and the length of the data as the last entry.
+fn pageOffsets(data: []const u8) ![]usize {
+    var list: std.ArrayList(usize) = .empty;
+    errdefer list.deinit(alloc);
+    var pos: usize = 0;
+    while (pos < data.len) {
+        try list.append(alloc, pos);
+        _ = try pageBody(data, &pos);
+    }
+    try list.append(alloc, pos);
+    return list.toOwnedSlice(alloc);
+}
+
+/// Writes the CRC of a page that a test has changed.
+fn fixCrc(page: []u8) void {
+    @memset(page[22..26], 0);
+    var crc: u32 = 0;
+    for (page) |b| {
+        crc ^= @as(u32, b) << 24;
+        for (0..8) |_| crc = if (crc & 0x8000_0000 != 0) (crc << 1) ^ 0x04c1_1db7 else crc << 1;
+    }
+    std.mem.writeInt(u32, page[22..26], crc, .little);
+}
+
+fn setGranule(page: []u8, granule: i64) void {
+    std.mem.writeInt(i64, page[6..14], granule, .little);
+    fixCrc(page);
+}
+
+test "ogg writer: finish accepts every length that trailingSilence allows" {
+    // Two frames of lengths: some end exactly where the held packet ends.
+    for (0..640) |n| {
+        var file = try makeFile(16_000, 1, n, 1000);
+        defer file.deinit(alloc);
+        const pcm = try readAll(file.items);
+        defer alloc.free(pcm);
+        try std.testing.expectEqual(n * 3, pcm.len);
+    }
+}
+
+test "ogg: a lost or damaged page near the end keeps the length" {
+    var file = try makeFile(16_000, 1, 16_000 * 6, 1000);
+    defer file.deinit(alloc);
+    const pages = try pageOffsets(file.items);
+    defer alloc.free(pages);
+    const count = pages.len - 1;
+    const full = 48_000 * 6;
+    // From the second audio page to the last page but one.
+    for (3..count - 1) |k| {
+        const removed = try std.mem.concat(alloc, u8, &.{ file.items[0..pages[k]], file.items[pages[k + 1]..] });
+        defer alloc.free(removed);
+        const a = try readAll(removed);
+        defer alloc.free(a);
+        try std.testing.expectEqual(full, a.len);
+
+        const damaged = try alloc.dupe(u8, file.items);
+        defer alloc.free(damaged);
+        damaged[pages[k + 1] - 10] ^= 0x55; // in the page's body
+        const b = try readAll(damaged);
+        defer alloc.free(b);
+        try std.testing.expectEqual(full, b.len);
+    }
+}
+
+test "ogg: a huge granule position is an error, not a crash" {
+    for ([_]i64{ std.math.maxInt(i64), std.math.maxInt(i64) - 1000, std.math.minInt(i64) }) |granule| {
+        for (2..5) |k| {
+            var file = try makeFile(16_000, 1, 16_000 * 3, 1000);
+            defer file.deinit(alloc);
+            const pages = try pageOffsets(file.items);
+            defer alloc.free(pages);
+            setGranule(file.items[pages[k]..pages[k + 1]], granule);
+            var src = ogg.SliceSource.init(file.items);
+            var r = try ogg.PacketReader.init(alloc, src.source(), .{});
+            defer r.deinit();
+            while (r.next() catch |err| blk: {
+                try std.testing.expectEqual(error.InvalidPacket, err);
+                break :blk null;
+            }) |_| {}
+        }
+    }
+    // duration(): the damaged last page is passed over.
+    var file = try makeFile(16_000, 1, 16_000 * 3, 1000);
+    defer file.deinit(alloc);
+    const pages = try pageOffsets(file.items);
+    defer alloc.free(pages);
+    const last = pages.len - 2;
+    setGranule(file.items[pages[2]..pages[3]], 5);
+    setGranule(file.items[pages[last]..pages[last + 1]], std.math.maxInt(i64));
+    var src = ogg.SliceSource.init(file.items);
+    var r = try ogg.Reader.init(alloc, src.source(), .{});
+    defer r.deinit();
+    try std.testing.expect((try r.duration()).? < 48_000 * 5);
+}
+
+test "ogg: tags with a wrong comment count do not leak" {
+    var aw = try std.Io.Writer.Allocating.initCapacity(alloc, 4096);
+    defer aw.deinit();
+    var writer = try ogg.Writer.init(alloc, .{
+        .channels = 1,
+        .input_sample_rate = 48_000,
+        .pre_skip = 312,
+        .serial = 1,
+        .comments = &.{ "ENCODER=test", "TITLE=x" },
+    });
+    defer writer.deinit();
+    try writer.writeHeaders(&aw.writer);
+    const data = aw.written();
+    const pages = try pageOffsets(data);
+    defer alloc.free(pages);
+    const page = data[pages[1]..pages[2]];
+    const body = page[27 + @as(usize, page[26]) ..];
+    const count = body[12 + std.mem.readInt(u32, body[8..12], .little) ..][0..4];
+    std.mem.writeInt(u32, count, std.mem.readInt(u32, count, .little) + 1, .little);
+    fixCrc(page);
+    var src = ogg.SliceSource.init(data);
+    var r = try ogg.PacketReader.init(alloc, src.source(), .{});
+    defer r.deinit(); // the testing allocator reports leaks
+    try std.testing.expectEqual(2, r.tags.comments.len);
+}
+
+test "ogg PacketReader: memory does not grow with the length of the file" {
+    var file = try makeFile(16_000, 1, 16_000 * 60, 1000);
+    defer file.deinit(alloc);
+    var src = ogg.SliceSource.init(file.items);
+    var r = try ogg.PacketReader.init(alloc, src.source(), .{});
+    defer r.deinit();
+    while (try r.next()) |_| try std.testing.expect(r.audio_queue.items.len <= 60);
+}
+
+test "ogg Reader: duration finds the last page at every distance from the end" {
+    var file = try makeFile(16_000, 1, 16_000 * 3, 1000);
+    defer file.deinit(alloc);
+    const pages = try pageOffsets(file.items);
+    defer alloc.free(pages);
+    const last = pages[pages.len - 2];
+    // Bytes that are no page follow, so that the last page starts around
+    // the border of the 64 kB blocks that duration() reads.
+    for (0..40) |i| {
+        const size = last + 65536 - 30 + i;
+        const data = try alloc.alloc(u8, size);
+        defer alloc.free(data);
+        @memset(data, 0);
+        @memcpy(data[0..file.items.len], file.items);
+        var src = ogg.SliceSource.init(data);
+        var r = try ogg.Reader.init(alloc, src.source(), .{});
+        defer r.deinit();
+        try std.testing.expectEqual(48_000 * 3, (try r.duration()).?);
+    }
+}
+
+test "ogg Reader: a stream whose positions do not start at 0" {
+    var file = try makeFile(16_000, 1, 16_000 * 5, 1000);
+    defer file.deinit(alloc);
+    const whole = try readAll(file.items);
+    defer alloc.free(whole);
+    const pages = try pageOffsets(file.items);
+    defer alloc.free(pages);
+    for (2..pages.len - 1) |k| setGranule(file.items[pages[k]..pages[k + 1]], granuleAt(file.items, pages[k]) + 1_000_000);
+    const pcm = try readAll(file.items);
+    defer alloc.free(pcm);
+    try std.testing.expectEqualSlices(f32, whole, pcm);
+    var src = ogg.SliceSource.init(file.items);
+    var r = try ogg.Reader.init(alloc, src.source(), .{});
+    defer r.deinit();
+    try std.testing.expectEqual(48_000 * 5, (try r.duration()).?);
+    for ([_]usize{ 100_000, 200_000, 239_000 }) |at| {
+        try r.seek(at);
+        var out: [960]f32 = undefined;
+        try std.testing.expectEqual(960, try r.read(&out));
+        for (out, whole[at..][0..960]) |x, y| try std.testing.expectApproxEqAbs(y, x, 0.01);
+    }
+}
+
+test "ogg Reader: junk before the audio does not move the seek target" {
+    var file = try makeFile(16_000, 1, 16_000 * 5, 1000);
+    defer file.deinit(alloc);
+    const whole = try readAll(file.items);
+    defer alloc.free(whole);
+    const pages = try pageOffsets(file.items);
+    defer alloc.free(pages);
+    const junk: [3000]u8 = @splat(0);
+    const data = try std.mem.concat(alloc, u8, &.{ file.items[0..pages[2]], &junk, file.items[pages[2]..] });
+    defer alloc.free(data);
+    var src = ogg.SliceSource.init(data);
+    var r = try ogg.Reader.init(alloc, src.source(), .{});
+    defer r.deinit();
+    for ([_]usize{ 0, 100_000, 200_000 }) |at| {
+        try r.seek(at);
+        try std.testing.expectEqual(pages[2] + junk.len, r.pr.first_audio_offset.?);
+        var out: [960]f32 = undefined;
+        try std.testing.expectEqual(960, try r.read(&out));
+        for (out, whole[at..][0..960]) |x, y| try std.testing.expectApproxEqAbs(y, x, 0.01);
+    }
+}
